@@ -67,7 +67,23 @@ dialog h2{margin:0 0 12px;font-size:1.25rem}
 .fim{display:flex;justify-content:flex-end;gap:10px;margin-top:18px}
 dialog output{display:block;min-height:1.5em;margin-top:10px;color:var(--fraca)}
 dialog a{color:var(--cor)}
-@media(max-width:400px){.meio{gap:2px}.pg #total{font-size:.8rem}}
+#dmarca{width:100vw;max-width:none;height:100dvh;max-height:none;margin:0;border-radius:0;padding:0;overflow:hidden;background:var(--fundo)}
+#dmarca[open]{display:flex;flex-direction:column}
+#dmarca header{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:max(6px,env(safe-area-inset-top)) 10px 6px;border-bottom:1px solid var(--linha)}
+#dmarca header button{min-width:44px;min-height:44px;background:none;border:0;color:var(--cor);font-weight:600}
+#dmarca header button:disabled{opacity:.35}
+.nav{display:flex;align-items:center;gap:2px}
+#mkrola{flex:1;overflow:auto;padding:12px}
+#mkfolha{position:relative;max-width:820px;margin:0 auto;min-height:60vh;background:#fff;touch-action:pan-y pinch-zoom;cursor:crosshair;user-select:none;-webkit-user-select:none}
+#mkcanvas canvas{display:block;width:100%;height:auto}
+#mkfolha svg{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+#mkrisco{fill:none;stroke:#d9480f;stroke-width:3;stroke-linecap:round;stroke-linejoin:round;opacity:.6}
+#mklinha{stroke:#d9480f;stroke-width:4;stroke-linecap:round}
+#dmarca footer{position:static;display:flex;align-items:center;gap:12px}
+#mkst{flex:1;margin:0;min-width:0;overflow-wrap:anywhere;font-size:.95rem}
+#mkouvir{white-space:nowrap}
+#mkouvir:disabled{opacity:.4}
+@media(max-width:400px){#leitura header button{padding:0 7px}.meio{gap:2px}.pg #total{font-size:.8rem}}
 </style>
 </head>
 <body>
@@ -86,6 +102,7 @@ dialog a{color:var(--cor)}
   <header>
     <button id="voltar" aria-label="Voltar ao início">←</button>
     <div id="nome"></div>
+    <button id="abrirMarca">Sublinhar</button>
     <button id="abrirMp3">MP3</button>
     <button class="abrirVoz">Voz</button>
   </header>
@@ -129,6 +146,19 @@ dialog a{color:var(--cor)}
   </div>
   <output id="mp3st"></output>
   <div class="fim"><button class="b fechar">Fechar</button><button class="b cheio" id="mp3ok">Salvar MP3</button></div>
+</dialog>
+
+<dialog id="dmarca" aria-label="Sublinhar onde a leitura começa">
+  <header>
+    <button id="mkfechar">Fechar</button>
+    <div class="nav">
+      <button id="mkantes" aria-label="Página anterior">◀</button>
+      <label class="pg"><input id="mkpag" type="number" min="1" inputmode="numeric" aria-label="Página"><span id="mktotal"></span></label>
+      <button id="mkdepois" aria-label="Próxima página">▶</button>
+    </div>
+  </header>
+  <div id="mkrola"><div id="mkfolha"><div id="mkcanvas"></div><svg aria-hidden="true"><polyline id="mkrisco"/><line id="mklinha" style="display:none"/></svg></div></div>
+  <footer><output id="mkst" role="status"></output><button class="b cheio" id="mkouvir" disabled>Ouvir daqui</button></footer>
 </dialog>
 
 <audio id="som" preload="auto"></audio>

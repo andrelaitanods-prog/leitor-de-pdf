@@ -103,6 +103,23 @@ export function limpar(t) {
     .trim();
 }
 
+// Qual linha foi sublinhada? linhas têm x, x2, y (base das letras) e h. Devolve { i, corte } ou null
+export function acharMarca(linhas, x, y) {
+  let melhor = null;
+  linhas.forEach((l, i) => {
+    const fora = Math.max(0, l.x - x, x - l.x2);
+    const custo = Math.abs(y - l.y - l.h * 0.1) + fora * 0.5;
+    if (!melhor || custo < melhor.custo) melhor = { i, custo };
+  });
+  if (!melhor || melhor.custo > linhas[melhor.i].h * 6) return null;
+  const l = linhas[melhor.i];
+  // palavra onde o traço começou (ou a seguinte, se começou no espaço antes dela)
+  const alvo = (x - l.x) / Math.max(1, l.x2 - l.x) * l.t.length;
+  let corte = 0;
+  for (const m of l.t.matchAll(/\S+/g)) if (m.index <= alvo + 1.5) corte = m.index;
+  return { i: melhor.i, corte };
+}
+
 // Resultado do OCR (tesseract) -> parágrafos, jogando fora sujeira do papel
 // bordas = moldes das linhas de borda das páginas vizinhas já lidas; altura = altura da imagem
 export function bordasDoOcr(blocos, altura) {

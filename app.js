@@ -34,6 +34,7 @@ let doc = null;            // { id, nome, pdf, n, pos:{p,i} }
 let cachePaginas = new Map();
 let cacheLinhas = new Map();
 let cacheCru = new Map();
+let brutos = new Map();    // linhas com posição de cada página, para o sublinhado
 let bordasOcr = new Map(); // cabeçalhos e rodapés vistos nas páginas escaneadas
 let audios = new Map();
 let vez = 0;               // muda a cada salto; trabalho antigo se descarta
@@ -117,7 +118,7 @@ async function lerPorOcr(p) {
     const altura = cv.height;
     const { data } = await w.recognize(cv, { rotateAuto: true }, { blocks: true, text: true });
     cv.width = 0;
-    return Object.assign(data, { altura });
+    return Object.assign(data, { altura, vista: v, largura: v.width });
   };
   const d = doc, g0 = d.giro || 0; // as páginas escaneadas de lado costumam vir todas iguais
   let melhor = await tentar(g0);
@@ -128,9 +129,28 @@ async function lerPorOcr(p) {
     if (r.confidence > melhor.confidence + 8) { melhor = r; d.giro = g; }
     if (melhor.confidence > 70) break;
   }
+  if ((d.giro || 0) !== g0 && d === doc && $('dmarca').open) mostrarPagina(mk.p); // endireita a folha na tela de sublinhar
   bordasOcr.set(p, T.bordasDoOcr(melhor.blocks, melhor.altura));
   const viz = [p - 2, p - 1, p + 1, p + 2].flatMap(k => bordasOcr.get(k) || []);
+  brutos.set(p, linhasDoOcr(melhor, new Set(viz)));
   return T.paragrafosDoOcr(melhor.blocks, melhor.altura, new Set(viz));
+}
+
+// Linhas do OCR com posição. O OCR endireita a página torta; "ponto" leva o toque para essa posição
+function linhasDoOcr(d, bordas) {
+  const ls = [];
+  for (const b of d.blocks || []) for (const pa of b.paragraphs || []) for (const l of pa.lines)
+    ls.push({ t: l.text.trim(), x: l.bbox.x0, x2: l.bbox.x1, y: l.bbox.y1 - (l.bbox.y1 - l.bbox.y0) * 0.2, h: (l.bbox.y1 - l.bbox.y0) * 0.8, l });
+  const a = d.rotateRadians || 0, cx = d.largura / 2, cy = d.altura / 2, c = Math.cos(a), s = Math.sin(a);
+  return {
+    ls, vista: d.vista,
+    ponto: (px, py) => { const [x, y] = d.vista.convertToViewportPoint(px, py); return [cx + (x - cx) * c - (y - cy) * s, cy + (x - cx) * s + (y - cy) * c]; },
+    volta: (x, y) => d.vista.convertToPdfPoint(cx + (x - cx) * c + (y - cy) * s, cy - (x - cx) * s + (y - cy) * c),
+    desde: (i, corte) => {
+      const fica = new Set(ls.slice(i).map(k => k.l)), prim = ls[i].l;
+      return T.paragrafosDoOcr(d.blocks.map(b => ({ paragraphs: (b.paragraphs || []).map(pa => ({ ...pa, lines: pa.lines.filter(l => fica.has(l)).map(l => l === prim ? { ...l, text: ls[i].t.slice(corte) } : l) })) })), d.altura, bordas);
+    },
+  };
 }
 
 function cru(p) {
@@ -147,7 +167,12 @@ function cru(p) {
         if (r.length || !texto) return r;
       }
       const viz = await Promise.all([p - 2, p - 1, p + 1, p + 2].filter(k => k >= 1 && k <= d.n).map(async k => (await linhas(k)).l));
-      return T.paragrafos(T.semMargens(l, h, viz));
+      const limpas = T.semMargens(l, h, viz);
+      brutos.set(p, {
+        ls: l, ponto: (px, py) => [px, h - py], volta: (x, y) => [x, h - y],
+        desde: (i, corte) => T.paragrafos(l.slice(i).filter((k, n) => !n || limpas.includes(k)).map((k, n) => n ? k : { ...k, t: k.t.slice(corte) })),
+      });
+      return T.paragrafos(limpas);
     })();
     pr.catch(() => cacheCru.delete(p));
     cacheCru.set(p, pr);
@@ -444,7 +469,7 @@ async function irPara(q) {
 async function abrir(id, nome, blob) {
   parar(); vez++; som.removeAttribute('src');
   operario?.postMessage({ limpar: true });
-  esquecerAudios(); cachePaginas = new Map(); cacheLinhas = new Map(); cacheCru = new Map(); bordasOcr = new Map(); mostrada = null;
+  esquecerAudios(); cachePaginas = new Map(); cacheLinhas = new Map(); cacheCru = new Map(); bordasOcr = new Map(); brutos = new Map(); mostrada = null;
   $('inicio').hidden = true; $('leitura').hidden = false; $('texto').replaceChildren();
   $('nome').textContent = nome; status('Abrindo o PDF…');
   try {
@@ -458,6 +483,7 @@ async function abrir(id, nome, blob) {
     doc = { id, nome, pdf, n: pdf.numPages, pos: { p: 1, i: 0 } };
   } catch (e) { doc = null; inicio(); aviso('Não consegui abrir este PDF: ' + e.message); return; }
   const g = JSON.parse(localStorage.getItem('leitor-pos-' + id) || 'null');
+  if (!g) abrirMarcar(1);
   mostrarEm(g && g.p <= doc.n ? g : { p: 1, i: 0 });
 }
 
@@ -496,6 +522,106 @@ async function inicio() {
     li.append(a, x); return li;
   }));
 }
+
+// ---------- Sublinhar onde a leitura começa ----------
+let mk = null; // { p, vista, marca, desenho }
+function abrirMarcar(p) {
+  parar();
+  if (!$('dmarca').open) $('dmarca').showModal();
+  mostrarPagina(p);
+}
+async function mostrarPagina(p) {
+  p = Math.min(doc.n, Math.max(1, Math.round(p) || 1));
+  mk?.desenho?.cancel();
+  const eu = mk = { p, vez: 0 }, d = doc;
+  $('mkpag').value = p; $('mktotal').textContent = 'de ' + d.n;
+  $('mkantes').disabled = p <= 1; $('mkdepois').disabled = p >= d.n;
+  limparMarca('Passe o dedo embaixo da primeira palavra.');
+  try {
+    const pg = await d.pdf.getPage(p);
+    if (eu !== mk) return;
+    const largura = $('mkfolha').clientWidth || 360;
+    const rot = (pg.rotate + (d.giro || 0)) % 360;
+    const v1 = pg.getViewport({ scale: 1, rotation: rot });
+    const cv = document.createElement('canvas');
+    eu.vista = pg.getViewport({ scale: largura * Math.min(3, Math.max(2, devicePixelRatio || 1)) / v1.width, rotation: rot });
+    cv.width = Math.round(eu.vista.width); cv.height = Math.round(eu.vista.height);
+    eu.desenho = pg.render({ canvas: cv, viewport: eu.vista });
+    await eu.desenho.promise;
+    if (eu !== mk) return;
+    $('mkcanvas').replaceChildren(cv);
+    $('mkrola').scrollTop = 0;
+  } catch (e) { if (eu === mk && e.name !== 'RenderingCancelledException') $('mkst').textContent = 'Não consegui mostrar a página: ' + e.message; }
+}
+function limparMarca(t) {
+  if (mk) mk.marca = null;
+  $('mkrisco').setAttribute('points', ''); $('mklinha').style.display = 'none'; $('mkouvir').disabled = true; $('mkst').textContent = t || '';
+}
+async function marcar(x, y) { // x, y de 0 a 1 dentro da folha
+  const eu = mk; if (!eu?.vista) return;
+  const n = ++eu.vez;
+  if (!brutos.has(eu.p)) $('mkst').textContent = 'Lendo as linhas desta página…';
+  try {
+    if (!brutos.has(eu.p)) { cacheCru.delete(eu.p); await cru(eu.p); }
+    if (eu !== mk || n !== eu.vez) return;
+    const b = brutos.get(eu.p);
+    const m = b && T.acharMarca(b.ls, ...b.ponto(...eu.vista.convertToPdfPoint(x * eu.vista.width, y * eu.vista.height)));
+    if (!m) return limparMarca('Não achei texto aí. Tente embaixo de uma palavra.');
+    const l = b.ls[m.i], x0 = l.x + (l.x2 - l.x) * m.corte / l.t.length, yb = l.y + l.h * 0.22;
+    const [ax, ay] = eu.vista.convertToViewportPoint(...b.volta(x0, yb)), [bx, by] = eu.vista.convertToViewportPoint(...b.volta(l.x2, yb));
+    const L = $('mklinha'), pc = (v, t) => v / t * 100;
+    L.setAttribute('x1', pc(ax, eu.vista.width) + '%'); L.setAttribute('x2', pc(bx, eu.vista.width) + '%');
+    L.setAttribute('y1', pc(ay, eu.vista.height) + '%'); L.setAttribute('y2', pc(by, eu.vista.height) + '%');
+    $('mkrisco').setAttribute('points', ''); L.style.display = '';
+    eu.marca = m; $('mkouvir').disabled = false;
+    $('mkst').textContent = `Começa em “${l.t.slice(m.corte).slice(0, 60)}”`;
+  } catch (e) { if (eu === mk) limparMarca(e.message); }
+}
+async function ouvirDaMarca() {
+  const { p, marca } = mk || {}; if (!marca) return;
+  const d = doc, minha = ++vez;
+  querTocar = true; botao(); tocarEspaco();
+  $('dmarca').close();
+  operario?.postMessage({ limpar: true }); esquecerAudios();
+  doc.pos = { p, i: 0 }; contador(); mostrada = null; $('texto').replaceChildren(); status('Traduzindo…');
+  const pr = (async () => {
+    let ps = brutos.get(p).desde(marca.i, marca.corte);
+    if (p < d.n) ps = T.separarRabo(ps)[0];
+    return T.trechos(await traduzir(ps));
+  })();
+  try {
+    const r = await pr;
+    if (d !== doc) return;
+    // a página passa a começar no sublinhado, também quando o PDF for reaberto
+    cachePaginas.set(p, Promise.resolve(r));
+    db('paginas', 'readwrite', s => s.put(r, `${d.id}|${pref.ocr ? 'ocr' : 'auto'}|${p}`)).catch(() => {});
+    if (minha === vez) { if (querTocar) tocar({ p, i: 0 }); else mostrarEm({ p, i: 0 }); }
+  } catch (e) { if (minha === vez) { parar(); status(e.message, true); } }
+}
+{
+  const f = $('mkfolha'); let pts = null;
+  const em = e => { const r = f.getBoundingClientRect(); return [(e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height]; };
+  f.onpointerdown = e => { if (!e.isPrimary || e.button) return; pts = [em(e)]; };
+  f.onpointermove = e => {
+    if (!pts || !e.isPrimary) return;
+    if (pts.length === 1) { try { f.setPointerCapture(e.pointerId); } catch {} limparMarca(''); }
+    pts.push(em(e));
+    const r = f.getBoundingClientRect();
+    $('mkrisco').setAttribute('points', pts.map(([x, y]) => `${x * r.width},${y * r.height}`).join(' '));
+  };
+  f.onpointerup = e => {
+    if (!pts || !e.isPrimary) return;
+    const ys = pts.map(q => q[1]).sort((a, b) => a - b), x = Math.min(...pts.map(q => q[0])); pts = null;
+    marcar(x, ys[ys.length >> 1]);
+  };
+  f.onpointercancel = () => { pts = null; $('mkrisco').setAttribute('points', ''); }; // virou rolagem
+}
+$('abrirMarca').onclick = () => abrirMarcar(doc.pos.p);
+$('mkfechar').onclick = () => $('dmarca').close();
+$('mkantes').onclick = () => mostrarPagina(mk.p - 1);
+$('mkdepois').onclick = () => mostrarPagina(mk.p + 1);
+$('mkpag').onchange = () => mostrarPagina(+$('mkpag').value);
+$('mkouvir').onclick = ouvirDaMarca;
 
 // ---------- Salvar MP3 ----------
 let salvando = false;
