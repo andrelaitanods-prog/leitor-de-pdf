@@ -8,3 +8,5 @@ piper-phonemize (MIT)             https://github.com/rhasspy/piper-phonemize
 espeak-ng (GPL 3)                 https://github.com/espeak-ng/espeak-ng
 lamejs (LGPL)                     https://github.com/breezystack/lamejs
 Vozes Piper faber, cadu e jeff (CC0) https://huggingface.co/rhasspy/piper-voices
+Bergamot Translator (MPL 2.0)     https://github.com/browsermt/bergamot-translator
+Modelo de tradução en-pt da Mozilla (MPL 2.0) https://github.com/mozilla/translations

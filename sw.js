@@ -1,6 +1,6 @@
 // Guarda o app no aparelho. As bibliotecas (lib/) não mudam: vêm do cache. O resto tenta a rede primeiro.
 const CACHE = 'leitor-v1';
-const BASE = ['./', 'index.html', 'app.js', 'texto.js', 'voz-worker.js', 'manifest.webmanifest', 'icone-512.png', 'lib/pdf/pdf.min.mjs', 'lib/pdf/pdf.worker.min.mjs'];
+const BASE = ['./', 'index.html', 'app.js', 'texto.js', 'voz-worker.js', 'traduz-worker.js', 'manifest.webmanifest', 'icone-512.png', 'lib/pdf/pdf.min.mjs', 'lib/pdf/pdf.worker.min.mjs'];
 // Estes cabeçalhos deixam a voz usar vários núcleos do processador.
 function isolar(r) {
   if (!r || r.status !== 200) return r;

@@ -209,34 +209,30 @@ function cru(p) {
 }
 
 // ---------- Tradução ----------
-async function pedirTraducao(t) {
-  for (let i = 0; ; i++) {
-    try {
-      const r = await fetch('https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=pt-BR&dt=t', {
-        method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: 'q=' + encodeURIComponent(t), signal: AbortSignal.timeout(20000),
-      });
-      if (!r.ok) throw new Error('o tradutor respondeu ' + r.status);
-      return (await r.json())[0].map(x => x[0] || '').join('');
-    } catch (e) {
-      if (i >= 3) throw new Error('Não consegui traduzir: ' + (navigator.onLine ? e.message : 'sem internet'));
-      await espera(1500 * 2 ** i);
-    }
+// Roda no próprio aparelho: sem limite de uso e sem internet depois da primeira vez
+let tradutor = null, pedTrad = new Map(), nTrad = 0;
+function pedirTraducao(textos) {
+  if (!tradutor) {
+    tradutor = new Worker(aqui('./traduz-worker.js'));
+    tradutor.onmessage = ({ data: m }) => {
+      if (m.progresso != null) {
+        if (pedTrad.size && !$('dmarca').open) status(m.progresso < 100 ? `Baixando o tradutor (só na primeira vez): ${m.progresso}%` : 'Traduzindo…');
+        return;
+      }
+      const p = pedTrad.get(m.id); pedTrad.delete(m.id);
+      if (p) m.erro ? p[1](new Error('Não consegui traduzir: ' + (navigator.onLine ? m.erro : 'na primeira vez é preciso internet'))) : p[0](m.textos);
+    };
+    tradutor.onerror = e => {
+      for (const p of pedTrad.values()) p[1](new Error('Não consegui traduzir: ' + (e.message || 'o tradutor não abriu')));
+      pedTrad.clear(); tradutor.terminate(); tradutor = null;
+    };
   }
+  return new Promise((ok, erro) => { const id = ++nTrad; pedTrad.set(id, [ok, erro]); tradutor.postMessage({ id, textos }); });
 }
 
 async function traduzir(ps) {
-  if (!ps.length || T.ehPortugues(ps.join(' '))) return ps;
-  ps = T.vocabularioMusical(ps);
-  const lotes = []; let a = [], n = 0;
-  for (const p of ps) { if (n + p.length > 4000 && a.length) { lotes.push(a); a = []; n = 0; } a.push(p); n += p.length; }
-  lotes.push(a);
-  const out = [];
-  for (const l of lotes) {
-    const r = (await pedirTraducao(l.join('\n'))).split('\n').map(x => x.trim());
-    if (r.length === l.length) out.push(...r);
-    else for (const p of l) out.push((await pedirTraducao(p)).replace(/\n/g, ' '));
-  }
-  return out.filter(Boolean);
+  if (!ps.length || !T.ehIngles(ps.join(' '))) return ps;
+  return T.corrigirMusica(ps, await pedirTraducao(T.vocabularioMusical(ps))).map(t => t.replace(/\s+/g, ' ').trim()).filter(Boolean);
 }
 
 // Página pronta para ouvir: lista de trechos em português
@@ -518,6 +514,7 @@ async function abrir(id, nome, blob) {
     };
     const pdf = await tarefa.promise;
     doc = { id, nome, pdf, n: pdf.numPages, pos: { p: 1, i: 0 } };
+    pedirTraducao([]).catch(() => {}); // já deixa o tradutor pronto
     abrindo = false;
   } catch (e) { abrindo = false; doc = null; inicio(); aviso('Não consegui abrir este PDF: ' + e.message); return; }
   const g = JSON.parse(localStorage.getItem('leitor-pos-' + id) || 'null');

@@ -204,12 +204,83 @@ export function trechos(ps, max = 650) {
   return out;
 }
 
-// O tradutor não sabe que o livro é de música: "players" viraria "jogadores" e "baton", "bastão"
+// Só traduz o que é inglês; português (ou trecho em outra língua) é lido como está
+export function ehIngles(t) {
+  const ps = palavras(t);
+  let en = 0, pt = 0;
+  for (const p of ps) { if (PALAVRAS_EN.has(p)) en++; if (PALAVRAS_PT.has(p)) pt++; }
+  if (pt > en * 1.5 && pt >= 3) return false;
+  return ps.length < 25 || en / ps.length > 0.12;
+}
+
+// O tradutor não sabe que o livro é de música: "key" viraria "chave" e "horn", "chifre".
+// Troca antes de traduzir; ele mantém as palavras que já chegam em português.
+const SINAIS = /\b(music|musical|orchestras?|orchestral|conductors?|conducting|symphon(?:y|ies|ic)|violin(?:s|ists?)?|cell(?:o|os|ists?)|quartets?|concertos?|sonatas?|choirs?|strings|woodwinds?|rehearsals?|musicians?|composers?|composition|cadences?|melod(?:y|ies|ic)|harmon(?:y|ies|ic)|chords?|counterpoint|bass|galant|partiment[oi]|treble|minuets?|arias?|tonic|dominant)\b/gi;
+const NOTA = { A: 'Lá', B: 'Si', C: 'Dó', D: 'Ré', E: 'Mi', F: 'Fá', G: 'Sol' };
+const ACID = { flat: ' bemol', sharp: ' sustenido', '♭': ' bemol', '♯': ' sustenido' };
+const MODO = { major: ' maior', minor: ' menor' };
+const TROCAS = [
+  [/\bDr\. (?=\p{Lu})/gu, 'Doctor '],
+  [/\bplayer(s?)\b/gi, 'musician$1'],
+  [/\bbaton(s?)\b/gi, 'batuta$1'],
+  [/\b([B-G])(?:[- ]?(flat|sharp)|([♭♯]))(?:[- ](major|minor))?\b/g, (_, n, a, b, m) => NOTA[n] + ACID[a || b] + (MODO[m] || '')],
+  [/\b(in|of|to|from|into|an?|the) A(?:[- ]?(flat|sharp)|([♭♯]))(?:[- ](major|minor))?\b/g, (_, p, a, b, m) => p + ' Lá' + ACID[a || b] + (MODO[m] || '')],
+  [/\b([B-G])[- ](major|minor)\b/g, (_, n, m) => NOTA[n] + MODO[m]],
+  [/\b(in|of|to|from|into) A[- ](major|minor)\b/g, (_, p, m) => p + ' Lá' + MODO[m]],
+  [/\b(first|second|third|fourth|fifth|sixth|seventh) scale degree\b/gi, '$1 degree of the scale'],
+  [/\bscale degree(s?)\b/gi, 'degree$1 of the scale'],
+  [/\b(major|minor|every|each|all|other|another|home|new|same|related|different|original|distant|principal|main|tonic|relative|this|that|the) key(s?)\b(?!board| (?:to|point|figure|role|element|idea|concept|factor|question|feature|part|person|word))/gi, (_, q, s) => q + (s ? ' tonalities' : ' tonality')],
+  [/\bkey (of|signature|change)\b/gi, 'tonality $1'],
+  [/\b(quarter|crotchet)[- ]note(s?)\b/gi, 'semínima$2'], [/\beighth[- ]note(s?)\b/gi, 'colcheia$1'],
+  [/\bsixteenth[- ]note(s?)\b/gi, 'semicolcheia$1'], [/\bhalf[- ]note(s?)\b/gi, 'mínima$1'], [/\bwhole[- ]note(s?)\b/gi, 'semibreve$1'],
+  [/\bhalf[- ]step(s?)\b/gi, 'semitone$1'], [/\bwhole[- ]step(s?)\b/gi, 'whole tone$1'],
+  [/\bstepwise\b/gi, 'by conjunct motion'], [/\bby step\b/gi, 'by conjunct motion'],
+  [/\b(full |orchestral |musical |the |a |his |her |this |printed )score(s?)\b/gi, '$1partitura$2'],
+  [/\bthorough-?bass\b/gi, 'figured bass'],
+  [/\bbass clef\b/gi, 'clave de Fá'], [/\btreble clef\b/gi, 'clave de Sol'],
+  [/\bdownbeat(s?)\b/gi, (_, s) => s ? 'tempos fortes' : 'tempo forte'], [/\bupbeat(s?)\b/gi, 'anacruse$1'],
+  [/\b(?:bow ?strokes?|bowings?)\b/gi, 'arcada'],
+  [/\bpitches\b/gi, 'notes'], [/\bstock\b/gi, 'standard'],
+  [/\b(?<!royal |supreme |tennis )court(s?)\b(?! of law)/gi, 'royal court$1'],
+];
+const ehMusica = ps => new Set((ps.join(' ').match(SINAIS) || []).map(s => s.toLowerCase())).size >= 2;
 export function vocabularioMusical(ps) {
-  const sinais = ps.join(' ').match(/\b(orchestras?|orchestral|conductors?|conducting|symphon(?:y|ies|ic)|violin(?:s|ists?)?|cell(?:o|os|ists?)|quartets?|concertos?|choirs?|strings|woodwinds?|rehearsals?|musicians?|composers?)\b/gi) || [];
-  if (new Set(sinais.map(s => s.toLowerCase())).size < 2) return ps;
-  return ps.map(p => p
-    .replace(/\bplayers\b/g, 'musicians').replace(/\bPlayers\b/g, 'Musicians')
-    .replace(/\bplayer\b/g, 'musician').replace(/\bPlayer\b/g, 'Musician')
-    .replace(/\bbatons?\b/g, 'batuta').replace(/\bBatons?\b/g, 'Batuta'));
+  const l = ehMusica(ps) ? TROCAS : TROCAS.slice(0, 1);
+  return ps.map(p => l.reduce((t, [de, para]) => t.replace(de, para), p));
+}
+
+// Erros que o tradutor comete sempre do mesmo jeito em texto de música, corrigidos já em português.
+const FEM = { o: 'a', os: 'as', um: 'uma', do: 'da', dos: 'das', no: 'na', nos: 'nas', ao: 'à', aos: 'às', pelo: 'pela', pelos: 'pelas', num: 'numa', dois: 'duas', esse: 'essa', este: 'esta', esses: 'essas', estes: 'estas', primeiro: 'primeira', segundo: 'segunda', terceiro: 'terceira', quarto: 'quarta', último: 'última', primeiros: 'primeiras', últimos: 'últimas', cada: 'cada', outro: 'outra', outros: 'outras' };
+const MASC = Object.fromEntries(Object.entries(FEM).map(([m, f]) => [f, m]));
+const comoEra = (a, b) => /^\p{Lu}/u.test(a) ? b[0].toUpperCase() + b.slice(1) : b;
+// "Na segunda medida" -> "No segundo compasso": troca o nome e ajusta os artigos antes dele
+function nome(t, de, para, mapa) {
+  const arts = Object.keys(mapa).join('|');
+  return t.replace(new RegExp(`(?<!\\p{L})((?:(?:${arts}) )*)(${de})(?!\\p{L})`, 'giu'), (tudo, a, n) =>
+    comoEra(tudo, a.replace(/\p{L}+/gu, x => comoEra(x, mapa[x.toLowerCase()] || x)) + (typeof para === 'function' ? para(n.toLowerCase()) : para)));
+}
+const GRAU = { segundo: 'segunda', terço: 'terça', terceiro: 'terça', quarto: 'quarta', quinto: 'quinta', sexto: 'sexta', sétimo: 'sétima', oitavo: 'oitava', décimo: 'décima' };
+const ADJ = { maior: 'maior', menor: 'menor', perfeito: 'justa', aumentado: 'aumentada', diminuído: 'diminuta', paralelo: 'paralela' };
+const S = s => s.replace(/s$/, '');
+const grau = g => GRAU[S(g)] + (/s$/.test(g) ? 's' : '');
+const adj = q => /^(maiores|menores)$/.test(q) ? q : ADJ[S(q)] + (/s$/.test(q) ? 's' : '');
+const G = '(?:segundo|terço|terceiro|quarto|quinto|sexto|sétimo|oitavo|décimo)s?', Q = '(?:maiores|menores|maior|menor|(?:perfeito|aumentado|diminuído|paralelo)s?)';
+export function corrigirMusica(originais, traduzidos) {
+  if (!ehMusica(originais)) return traduzidos;
+  return traduzidos.map((t, i) => {
+    const en = originais[i] || '';
+    if (/\b(second|third|fourth|fifth|sixth|seventh|octave|tenth)/i.test(en))
+      t = nome(t, `${G}(?: (?:e|ou) ${G})? ${Q}`, n => n.split(' ').map((x, k, l) => k === l.length - 1 ? adj(x) : /^(e|ou)$/.test(x) ? x : grau(x)).join(' '), FEM);
+    if (/\b(measure|bar)s?\b/i.test(en)) t = nome(nome(nome(t, 'medidas|barras', 'compassos', MASC), 'medida|barra', 'compasso', MASC), 'bar', 'compasso', {}).replace(/\bbares\b/g, 'compassos');
+    if (/\bwoodwind/i.test(en)) t = nome(t, 'ventos de madeira|sopros de madeira|instrumentos de sopro de madeira', 'madeiras', FEM);
+    if (/\bbrass\b/i.test(en)) t = t.replace(/(?<!\p{L})o latão/gu, 'os metais').replace(/(?<!\p{L})O latão/gu, 'Os metais').replace(/\blatão/g, 'metais');
+    if (/\bhorns?\b/i.test(en)) t = nome(nome(t, 'chifres|cornos|buzinas', 'trompas', FEM), 'chifre|corno|buzina', 'trompa', FEM);
+    if (/bass/i.test(en)) t = t.replace(/linha(s?) d[eo]s? (?:graves?|baixos?)/gi, 'linha$1 do baixo').replace(/(baixo|graves) figurados?/gi, 'baixo cifrado');
+    if (/voice[- ]leading/i.test(en)) t = t.replace(/(liderança|condução|direção) (?:da|de|das) voz(?:es)?/gi, 'condução das vozes').replace(/vozes? (?:líder|principal)/gi, 'condução das vozes');
+    if (/\brests?\b/i.test(en)) t = nome(nome(t, 'descansos', 'pausas', FEM), 'descanso', 'pausa', FEM);
+    // o tradutor às vezes come letras dos nomes das notas
+    t = t.replace(/(?<!\p{L})(Dó|Ré|Mi|Fá|Sol|Lá|Si) be\p{L}*(?= maior| menor)/gu, '$1 bemol').replace(/(?<!\p{L})(Dó|Ré|Mi|Fá|Sol|Lá|Si) su\p{L}*(?= maior| menor)/gu, '$1 sustenido');
+    if (/\bplay/i.test(en)) t = t.replace(/(?<!\p{L})(jog)(a|am|ue|uem|ar|ou|aram|ando|ava|avam|ado|ada)(?!\p{L})/giu, (_, r, f) => comoEra(r, 'to' + (/^u/.test(f) ? 'qu' + f.slice(1) : 'c' + f)));
+    return t;
+  });
 }
