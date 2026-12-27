@@ -1,0 +1,594 @@
+import * as pdfjs from './lib/pdf/pdf.min.mjs';
+import * as T from './texto.js';
+
+const aqui = f => new URL(f, import.meta.url).href;
+pdfjs.GlobalWorkerOptions.workerSrc = aqui('./lib/pdf/pdf.worker.min.mjs');
+
+const $ = id => document.getElementById(id);
+const espera = ms => new Promise(r => setTimeout(r, ms));
+
+// ---------- Preferências ----------
+const pref = Object.assign({ motor: 'aparelho', vozes: {}, vel: 1, chaves: {}, ocr: false },
+  JSON.parse(localStorage.getItem('leitor-pref') || '{}'));
+const salvarPref = () => localStorage.setItem('leitor-pref', JSON.stringify(pref));
+
+// ---------- Guardar PDFs e páginas já processadas ----------
+const banco = new Promise((ok, erro) => {
+  const r = indexedDB.open('leitor-pdf', 1);
+  r.onupgradeneeded = () => { r.result.createObjectStore('docs', { keyPath: 'id' }); r.result.createObjectStore('paginas'); };
+  r.onsuccess = () => ok(r.result);
+  r.onerror = () => erro(r.error);
+});
+async function db(loja, modo, f) {
+  const b = await banco;
+  return new Promise((ok, erro) => {
+    const t = b.transaction(loja, modo);
+    const r = f(t.objectStore(loja));
+    t.oncomplete = () => ok(r?.result);
+    t.onerror = t.onabort = () => erro(t.error);
+  });
+}
+
+// ---------- Estado ----------
+let doc = null;            // { id, nome, pdf, n, pos:{p,i} }
+let cachePaginas = new Map();
+let cacheLinhas = new Map();
+let cacheCru = new Map();
+let bordasOcr = new Map(); // cabeçalhos e rodapés vistos nas páginas escaneadas
+let audios = new Map();
+let vez = 0;               // muda a cada salto; trabalho antigo se descarta
+let querTocar = false;
+
+const status = (t, erro) => { $('status').textContent = t || ''; $('status').classList.toggle('erro', !!erro); };
+
+// ---------- Ler a página: texto do PDF ou OCR ----------
+function linhas(p) {
+  if (!cacheLinhas.has(p)) cacheLinhas.set(p, (async () => {
+    const pg = await doc.pdf.getPage(p);
+    const v = pg.getViewport({ scale: 1 });
+    const c = await pg.getTextContent();
+    return { l: T.linhasDoPdf(c.items, v.height), h: v.height };
+  })());
+  return cacheLinhas.get(p);
+}
+
+async function temImagem(p) {
+  const ops = await (await doc.pdf.getPage(p)).getOperatorList();
+  const O = pdfjs.OPS;
+  const im = new Set([O.paintImageXObject, O.paintInlineImageXObject, O.paintImageMaskXObject, O.paintImageXObjectRepeat, O.paintImageMaskXObjectGroup, O.paintInlineImageXObjectGroup]);
+  return ops.fnArray.some(f => im.has(f));
+}
+
+let ocrPronto = null;
+function ocr() {
+  return ocrPronto ||= (async () => {
+    if (!window.Tesseract) await new Promise((ok, erro) => {
+      const s = document.createElement('script');
+      s.src = aqui('./lib/ocr/tesseract.min.js'); s.onload = ok; s.onerror = () => erro(new Error('não consegui carregar o OCR'));
+      document.head.append(s);
+    });
+    return Tesseract.createWorker(['eng', 'por'], 1, {
+      workerPath: aqui('./lib/ocr/worker.min.js'), corePath: aqui('./lib/ocr'), langPath: aqui('./lib/ocr'), workerBlobURL: false,
+    });
+  })().catch(e => { ocrPronto = null; throw e; });
+}
+
+// Clareia o papel: divide a imagem pelo fundo estimado, tirando sombra e amarelado
+function limparImagem(cv) {
+  const w = cv.width, h = cv.height, B = 24;
+  const cx = cv.getContext('2d', { willReadFrequently: true });
+  const im = cx.getImageData(0, 0, w, h), d = im.data;
+  const gw = Math.ceil(w / B), gh = Math.ceil(h / B);
+  const fundo = new Uint8ClampedArray(gw * gh * 4).fill(255);
+  const g = new Uint8Array(w * h);
+  for (let i = 0; i < g.length; i++) g[i] = (d[i * 4] * 77 + d[i * 4 + 1] * 150 + d[i * 4 + 2] * 29) >> 8;
+  const hist = new Uint16Array(256);
+  for (let y = 0; y < gh; y++) for (let x = 0; x < gw; x++) {
+    hist.fill(0); let n = 0;
+    for (let yy = y * B; yy < Math.min(h, y * B + B); yy += 2) for (let xx = x * B; xx < Math.min(w, x * B + B); xx += 2) { hist[g[yy * w + xx]]++; n++; }
+    let k = 255, s = 0; while (k > 0 && (s += hist[k]) < n * 0.15) k--;
+    const j = (y * gw + x) * 4; fundo[j] = fundo[j + 1] = fundo[j + 2] = Math.max(k, 60);
+  }
+  const p = document.createElement('canvas'); p.width = gw; p.height = gh;
+  p.getContext('2d').putImageData(new ImageData(fundo, gw, gh), 0, 0);
+  const q = document.createElement('canvas'); q.width = w; q.height = h;
+  const qx = q.getContext('2d', { willReadFrequently: true });
+  qx.imageSmoothingEnabled = true; qx.imageSmoothingQuality = 'high'; qx.drawImage(p, 0, 0, w, h);
+  const f = qx.getImageData(0, 0, w, h).data;
+  for (let i = 0; i < g.length; i++) {
+    const v = Math.min(255, Math.max(0, (g[i] / f[i * 4] * 255 - 40) * 1.2));
+    d[i * 4] = d[i * 4 + 1] = d[i * 4 + 2] = v; d[i * 4 + 3] = 255;
+  }
+  cx.putImageData(im, 0, 0);
+  q.width = p.width = 0;
+}
+
+async function lerPorOcr(p) {
+  const pg = await doc.pdf.getPage(p);
+  const w = await ocr();
+  const tentar = async giro => {
+    const v1 = pg.getViewport({ scale: 1, rotation: (pg.rotate + giro) % 360 });
+    const v = pg.getViewport({ scale: Math.min(4, 2500 / Math.max(v1.width, v1.height)), rotation: (pg.rotate + giro) % 360 });
+    const cv = document.createElement('canvas');
+    cv.width = Math.round(v.width); cv.height = Math.round(v.height);
+    // intent print: não depende da tela estar ligada para desenhar
+    await pg.render({ canvas: cv, viewport: v, intent: 'print' }).promise;
+    limparImagem(cv);
+    const altura = cv.height;
+    const { data } = await w.recognize(cv, { rotateAuto: true }, { blocks: true, text: true });
+    cv.width = 0;
+    return Object.assign(data, { altura });
+  };
+  const d = doc, g0 = d.giro || 0; // as páginas escaneadas de lado costumam vir todas iguais
+  let melhor = await tentar(g0);
+  // página escaneada de lado ou de cabeça para baixo
+  if (melhor.confidence < 55 && melhor.text.trim().length > 40) for (const g of [0, 90, 270, 180]) {
+    if (g === g0) continue;
+    const r = await tentar(g);
+    if (r.confidence > melhor.confidence + 8) { melhor = r; d.giro = g; }
+    if (melhor.confidence > 70) break;
+  }
+  bordasOcr.set(p, T.bordasDoOcr(melhor.blocks, melhor.altura));
+  const viz = [p - 2, p - 1, p + 1, p + 2].flatMap(k => bordasOcr.get(k) || []);
+  return T.paragrafosDoOcr(melhor.blocks, melhor.altura, new Set(viz));
+}
+
+function cru(p) {
+  if (!cacheCru.has(p)) {
+    const d = doc;
+    const pr = (async () => {
+      const { l, h } = await linhas(p);
+      const texto = l.map(x => x.t).join('\n');
+      let porOcr = pref.ocr || T.textoRuim(texto);
+      if (!porOcr && texto.length < 200) porOcr = await temImagem(p);
+      if (porOcr) {
+        if (d === doc && p === doc.pos.p) status(`Página ${p} é imagem: reconhecendo o texto…`);
+        const r = await lerPorOcr(p);
+        if (r.length || !texto) return r;
+      }
+      const viz = await Promise.all([p - 2, p - 1, p + 1, p + 2].filter(k => k >= 1 && k <= d.n).map(async k => (await linhas(k)).l));
+      return T.paragrafos(T.semMargens(l, h, viz));
+    })();
+    pr.catch(() => cacheCru.delete(p));
+    cacheCru.set(p, pr);
+  }
+  return cacheCru.get(p);
+}
+
+// ---------- Tradução ----------
+async function pedirTraducao(t) {
+  for (let i = 0; ; i++) {
+    try {
+      const r = await fetch('https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=pt-BR&dt=t', {
+        method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: 'q=' + encodeURIComponent(t), signal: AbortSignal.timeout(20000),
+      });
+      if (!r.ok) throw new Error('o tradutor respondeu ' + r.status);
+      return (await r.json())[0].map(x => x[0] || '').join('');
+    } catch (e) {
+      if (i >= 3) throw new Error('Não consegui traduzir: ' + (navigator.onLine ? e.message : 'sem internet'));
+      await espera(1500 * 2 ** i);
+    }
+  }
+}
+
+async function traduzir(ps) {
+  if (!ps.length || T.ehPortugues(ps.join(' '))) return ps;
+  ps = T.vocabularioMusical(ps);
+  const lotes = []; let a = [], n = 0;
+  for (const p of ps) { if (n + p.length > 4000 && a.length) { lotes.push(a); a = []; n = 0; } a.push(p); n += p.length; }
+  lotes.push(a);
+  const out = [];
+  for (const l of lotes) {
+    const r = (await pedirTraducao(l.join('\n'))).split('\n').map(x => x.trim());
+    if (r.length === l.length) out.push(...r);
+    else for (const p of l) out.push((await pedirTraducao(p)).replace(/\n/g, ' '));
+  }
+  return out.filter(Boolean);
+}
+
+// Página pronta para ouvir: lista de trechos em português
+function pagina(p) {
+  if (!cachePaginas.has(p)) {
+    const d = doc;
+    const chave = `${d.id}|${pref.ocr ? 'ocr' : 'auto'}|${p}`;
+    const pr = (async () => {
+      const g = await db('paginas', 'readonly', s => s.get(chave)).catch(() => null);
+      if (g) return g;
+      let [ps, ] = p < d.n ? T.separarRabo(await cru(p)) : [await cru(p)];
+      if (p > 1) ps = T.juntarRabo(T.separarRabo(await cru(p - 1))[1], ps);
+      if (d === doc && p === doc.pos.p) status('Traduzindo…');
+      const r = T.trechos(await traduzir(ps));
+      db('paginas', 'readwrite', s => s.put(r, chave)).catch(() => {});
+      return r;
+    })();
+    pr.catch(() => cachePaginas.delete(p));
+    cachePaginas.set(p, pr);
+  }
+  return cachePaginas.get(p);
+}
+
+// ---------- Vozes ----------
+let operario = null, pedidos = new Map(), nPedido = 0;
+function vozAparelho(texto, voz) {
+  if (!operario) {
+    operario = new Worker(aqui('./voz-worker.js'), { type: 'module' });
+    operario.onmessage = ({ data: m }) => {
+      if (m.progresso != null) {
+        const t = m.progresso < 1 ? `Baixando a voz (só na primeira vez): ${Math.round(m.progresso * 100)}%` : '';
+        if ($('dvoz').open) $('vozst').textContent = t || 'Preparando…';
+        else if ($('dmp3').open) $('mp3st').textContent = t || 'Preparando a voz…';
+        else status(t || (querTocar && noEspaco ? 'Preparando a voz…' : ''));
+        return;
+      }
+      const p = pedidos.get(m.id); pedidos.delete(m.id);
+      if (p) m.erro ? p[1](new Error(m.erro)) : p[0](m.blob);
+    };
+    operario.onerror = e => {
+      for (const p of pedidos.values()) p[1](new Error('a voz do aparelho falhou: ' + (e.message || 'navegador antigo?')));
+      pedidos.clear(); operario = null;
+    };
+  }
+  return new Promise((ok, erro) => { const id = ++nPedido; pedidos.set(id, [ok, erro]); operario.postMessage({ id, texto, voz }); });
+}
+
+async function conferir(r, nome) {
+  if (r.ok) return r;
+  let m = '';
+  try { const j = await r.json(); m = j.detail?.message || j.error?.message || ''; } catch {}
+  const e = new Error(r.status === 401 || r.status === 403 || (r.status === 400 && /key/i.test(m)) ? `${nome} não aceitou a chave. ${m}` : `${nome}: ${m || 'erro ' + r.status}`);
+  e.definitivo = r.status >= 400 && r.status < 500 && r.status !== 429;
+  throw e;
+}
+
+const MOTORES = {
+  aparelho: {
+    adiante: 4000, max: 650,
+    vozes: async () => [['faber', 'Faber'], ['cadu', 'Cadu'], ['jeff', 'Jeff']],
+    falar: vozAparelho,
+  },
+  eleven: {
+    adiante: 900, max: 650, nome: 'ElevenLabs',
+    vozes: async k => (await (await conferir(await fetch('https://api.elevenlabs.io/v1/voices', { headers: { 'xi-api-key': k } }), 'ElevenLabs')).json())
+      .voices.map(v => [v.voice_id, v.name]),
+    falar: async (text, voz, k) => (await conferir(await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voz)}?output_format=mp3_44100_64`, {
+      method: 'POST', headers: { 'xi-api-key': k, 'Content-Type': 'application/json' }, body: JSON.stringify({ text, model_id: 'eleven_multilingual_v2' }),
+    }), 'ElevenLabs')).blob(),
+  },
+  google: {
+    adiante: 1800, max: 650, nome: 'Google',
+    vozes: async k => (await (await conferir(await fetch('https://texttospeech.googleapis.com/v1/voices?languageCode=pt-BR', { headers: { 'X-Goog-Api-Key': k } }), 'Google')).json())
+      .voices.filter(v => /Chirp3-HD/.test(v.name)).map(v => [v.name, v.name.split('-').pop() + (v.ssmlGender === 'FEMALE' ? ' (feminina)' : ' (masculina)')]),
+    falar: async (text, name, k) => {
+      const j = await (await conferir(await fetch('https://texttospeech.googleapis.com/v1/text:synthesize', {
+        method: 'POST', headers: { 'X-Goog-Api-Key': k, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ input: { text }, voice: { languageCode: 'pt-BR', name }, audioConfig: { audioEncoding: 'MP3' } }),
+      }), 'Google')).json();
+      return new Blob([Uint8Array.from(atob(j.audioContent), c => c.charCodeAt(0))], { type: 'audio/mpeg' });
+    },
+  },
+};
+
+async function falar(texto) {
+  const m = MOTORES[pref.motor];
+  const voz = pref.vozes[pref.motor] || (pref.motor === 'aparelho' ? 'faber' : '');
+  const chave = pref.chaves[pref.motor];
+  if (m.nome && !chave) throw Object.assign(new Error(`Coloque sua chave do ${m.nome} em Voz.`), { definitivo: true });
+  if (!voz) throw Object.assign(new Error('Escolha uma voz em Voz.'), { definitivo: true });
+  for (let i = 0; ; i++) {
+    try { return await m.falar(texto, voz, chave); } catch (e) {
+      if (e.definitivo || e.message === 'cancelado' || i >= 3) throw e;
+      await espera(1500 * 2 ** i);
+    }
+  }
+}
+
+// ---------- Fila de leitura ----------
+const chavePos = q => q.p + ':' + q.i;
+
+// Primeiro trecho válido a partir de q (pula páginas vazias). null = fim
+async function achar(q) {
+  let { p, i } = q;
+  for (; p <= doc.n; p++, i = 0) if (i < (await pagina(p)).length) return { p, i };
+  return null;
+}
+
+function audioDe(q) {
+  const k = chavePos(q);
+  if (!audios.has(k)) {
+    const pr = pagina(q.p).then(ts => falar(ts[q.i])).then(b => URL.createObjectURL(b));
+    pr.catch(() => audios.delete(k));
+    audios.set(k, pr);
+  }
+  return audios.get(k);
+}
+
+function esquecerAudios(manter = () => false) {
+  for (const [k, pr] of audios) if (!manter(k)) { audios.delete(k); pr.then(URL.revokeObjectURL, () => {}); }
+}
+
+async function adiantar(q, minha) {
+  try {
+    // adiante = letras já faladas à frente (1000 letras são mais ou menos 1 minuto)
+    for (let n = 0; n < MOTORES[pref.motor].adiante;) {
+      q = await achar({ p: q.p, i: q.i + 1 });
+      if (!q || minha !== vez) return;
+      n += (await pagina(q.p))[q.i].length;
+      await audioDe(q);
+      if (minha !== vez) return;
+    }
+    if (q.p < doc.n) await pagina(q.p + 1);
+  } catch {} // se falhou, tenta de novo quando chegar a hora
+}
+
+// Enquanto o próximo trecho não fica pronto, toca um som inaudível: sem som, o celular congela a página
+const espaco = (() => {
+  const n = 22050, b = new DataView(new ArrayBuffer(44 + n * 2));
+  const s = (o, t) => [...t].forEach((c, i) => b.setUint8(o + i, c.charCodeAt(0)));
+  s(0, 'RIFF'); b.setUint32(4, 36 + n * 2, true); s(8, 'WAVEfmt '); b.setUint32(16, 16, true); b.setUint16(20, 1, true); b.setUint16(22, 1, true);
+  b.setUint32(24, n, true); b.setUint32(28, n * 2, true); b.setUint16(32, 2, true); b.setUint16(34, 16, true); s(36, 'data'); b.setUint32(40, n * 2, true);
+  for (let i = 0; i < n; i++) b.setInt16(44 + i * 2, Math.round(24 * Math.sin(2 * Math.PI * 40 * i / n)), true);
+  return URL.createObjectURL(new Blob([b], { type: 'audio/wav' }));
+})();
+
+const som = $('som');
+let noEspaco = false;
+function tocarEspaco() { noEspaco = true; som.loop = true; som.src = espaco; som.play().catch(() => {}); }
+
+async function tocar(q) {
+  const minha = ++vez;
+  querTocar = true; botao();
+  let pronto = false;
+  const url0 = audios.get(chavePos(q));
+  if (url0) await Promise.race([url0.then(() => { pronto = true; }, () => {}), Promise.resolve()]);
+  if (!pronto) tocarEspaco();
+  try {
+    q = await achar(q);
+    if (minha !== vez) return;
+    if (!q) { parar(); status('Fim do documento.'); return; }
+    irPara(q);
+    if (!pronto) status('Preparando a voz…');
+    let url;
+    for (let n = 0; ; n++) {
+      try { url = await audioDe(q); break; } catch (e) {
+        if (minha !== vez) return;
+        if (e.definitivo || (n >= 4 && e.message !== 'cancelado')) throw e;
+        await espera(e.message === 'cancelado' ? 50 : 4000);
+      }
+    }
+    if (minha !== vez) return;
+    noEspaco = false; som.loop = false; som.src = url;
+    som.defaultPlaybackRate = som.playbackRate = pref.vel;
+    status('');
+    if (querTocar) await som.play();
+    esquecerAudios(k => { const [p, i] = k.split(':').map(Number); return p > q.p || (p === q.p && i >= q.i - 1); });
+    adiantar(q, minha);
+  } catch (e) {
+    if (minha !== vez || e.name === 'AbortError') return;
+    parar();
+    status(e.name === 'NotAllowedError' ? 'Toque em ▶ para ouvir.' : e.message, e.name !== 'NotAllowedError');
+  }
+}
+
+function saltar(q) {
+  operario?.postMessage({ limpar: true });
+  esquecerAudios();
+  if (querTocar) tocar(q); else { vez++; noEspaco = false; som.removeAttribute('src'); mostrarEm(q); }
+}
+async function mostrarEm(q) {
+  const minha = vez;
+  doc.pos = q; contador();
+  status('Preparando a página…');
+  try { const r = await achar(q); if (minha !== vez) return; status(''); if (r) irPara(r); } catch (e) { if (minha === vez) status(e.message, true); }
+}
+
+function parar() { querTocar = false; som.pause(); botao(); }
+function alternar() {
+  if (!doc) return;
+  if (querTocar) return parar();
+  if (som.src && !noEspaco && !som.ended) { querTocar = true; botao(); som.play().catch(e => status(e.message, true)); adiantar(doc.pos, vez); }
+  else tocar(doc.pos);
+}
+async function vizinho(d) {
+  if (!doc) return;
+  let { p, i } = doc.pos; i += d;
+  if (i < 0) {
+    if (p === 1) i = 0;
+    else { p--; try { i = Math.max(0, (await pagina(p)).length - 1); } catch (e) { return status(e.message, true); } }
+  }
+  if (d > 0 && querTocar) tocar({ p, i }); else saltar({ p, i });
+}
+
+som.onended = () => { if (querTocar && !noEspaco) tocar({ p: doc.pos.p, i: doc.pos.i + 1 }); };
+// pausado por ligação, fone desconectado etc.
+som.onpause = () => { if (querTocar && !som.ended && !noEspaco && som.currentTime > 0 && !som.seeking) setTimeout(() => { if (som.paused && querTocar && !noEspaco && !som.ended && som.currentTime > 0) { querTocar = false; botao(); } }, 400); };
+som.onerror = () => { if (querTocar && !noEspaco && som.getAttribute('src')) { audios.delete(chavePos(doc.pos)); tocar({ p: doc.pos.p, i: doc.pos.i + 1 }); } };
+
+// Controles na tela bloqueada e no fone
+if ('mediaSession' in navigator) {
+  const ms = navigator.mediaSession;
+  const h = { play: () => querTocar || alternar(), pause: parar, stop: parar, previoustrack: () => vizinho(-1), nexttrack: () => vizinho(1),
+    seekbackward: () => { som.currentTime = Math.max(0, som.currentTime - 10); }, seekforward: () => { som.currentTime = Math.min(som.duration || 0, som.currentTime + 10); } };
+  for (const k in h) try { ms.setActionHandler(k, h[k]); } catch {}
+}
+
+// ---------- Tela ----------
+function botao() {
+  $('tocar').textContent = querTocar ? '❚❚' : '▶';
+  $('tocar').setAttribute('aria-label', querTocar ? 'Pausar' : 'Ouvir');
+  if ('mediaSession' in navigator) navigator.mediaSession.playbackState = querTocar ? 'playing' : 'paused';
+}
+function contador() {
+  $('pag').value = doc.pos.p; $('total').textContent = 'de ' + doc.n;
+  localStorage.setItem('leitor-pos-' + doc.id, JSON.stringify(doc.pos));
+  if ('mediaSession' in navigator) navigator.mediaSession.metadata = new MediaMetadata({ title: doc.nome, artist: `Página ${doc.pos.p} de ${doc.n}`, album: 'Leitor de PDF', artwork: [{ src: aqui('./icone-512.png'), sizes: '512x512', type: 'image/png' }] });
+}
+let mostrada = null;
+async function irPara(q) {
+  const d = doc;
+  doc.pos = q; contador();
+  const chave = d.id + q.p;
+  if (mostrada !== chave || !$('texto').children.length) {
+    const ts = await pagina(q.p);
+    if (d !== doc || doc.pos.p !== q.p) return;
+    mostrada = chave;
+    $('texto').replaceChildren(...ts.map((t, i) => {
+      const e = document.createElement('p'); e.textContent = t;
+      e.onclick = () => { querTocar = true; tocarEspaco(); saltar({ p: q.p, i }); };
+      return e;
+    }));
+  }
+  [...$('texto').children].forEach((e, i) => e.classList.toggle('agora', i === doc.pos.i));
+  $('texto').children[doc.pos.i]?.scrollIntoView({ block: 'center', behavior: document.hidden ? 'auto' : 'smooth' });
+}
+
+async function abrir(id, nome, blob) {
+  parar(); vez++; som.removeAttribute('src');
+  operario?.postMessage({ limpar: true });
+  esquecerAudios(); cachePaginas = new Map(); cacheLinhas = new Map(); cacheCru = new Map(); bordasOcr = new Map(); mostrada = null;
+  $('inicio').hidden = true; $('leitura').hidden = false; $('texto').replaceChildren();
+  $('nome').textContent = nome; status('Abrindo o PDF…');
+  try {
+    doc?.pdf.destroy?.();
+    const tarefa = pdfjs.getDocument({ data: await blob.arrayBuffer(), cMapUrl: aqui('./lib/pdf/cmaps/'), standardFontDataUrl: aqui('./lib/pdf/standard_fonts/'), wasmUrl: aqui('./lib/pdf/wasm/') });
+    tarefa.onPassword = (dar, motivo) => {
+      const s = prompt(motivo === 2 ? 'Senha errada. Tente de novo:' : 'Este PDF pede senha:');
+      if (s == null) tarefa.destroy(); else dar(s);
+    };
+    const pdf = await tarefa.promise;
+    doc = { id, nome, pdf, n: pdf.numPages, pos: { p: 1, i: 0 } };
+  } catch (e) { doc = null; inicio(); aviso('Não consegui abrir este PDF: ' + e.message); return; }
+  const g = JSON.parse(localStorage.getItem('leitor-pos-' + id) || 'null');
+  mostrarEm(g && g.p <= doc.n ? g : { p: 1, i: 0 });
+}
+
+const aviso = t => { $('aviso').textContent = t; };
+
+async function escolher(f) {
+  if (!f) return;
+  aviso('');
+  const nome = f.name.replace(/\.pdf$/i, '');
+  const id = `${f.name}|${f.size}`;
+  try {
+    await db('docs', 'readwrite', s => s.put({ id, nome, blob: f, quando: Date.now() }));
+    navigator.storage?.persist?.();
+  } catch { /* sem espaço: abre assim mesmo, só não fica guardado */ }
+  abrir(id, nome, f);
+}
+
+async function inicio() {
+  $('inicio').hidden = false; $('leitura').hidden = true;
+  let ds = [];
+  try { ds = (await db('docs', 'readonly', s => s.getAll())).sort((a, b) => b.quando - a.quando); } catch {}
+  $('guardados').hidden = !ds.length;
+  $('lista').replaceChildren(...ds.map(d => {
+    const li = document.createElement('li');
+    const a = document.createElement('button'); a.className = 'livro';
+    const g = JSON.parse(localStorage.getItem('leitor-pos-' + d.id) || 'null');
+    a.append(d.nome, Object.assign(document.createElement('small'), { textContent: g ? `parou na página ${g.p}` : 'ainda não lido' }));
+    a.onclick = () => { db('docs', 'readwrite', s => s.put({ ...d, quando: Date.now() })).catch(() => {}); abrir(d.id, d.nome, d.blob); };
+    const x = document.createElement('button'); x.className = 'tirar'; x.textContent = '✕'; x.setAttribute('aria-label', 'Tirar da lista: ' + d.nome);
+    x.onclick = async () => {
+      if (!confirm(`Tirar “${d.nome}” do leitor? O arquivo original continua no aparelho.`)) return;
+      await db('docs', 'readwrite', s => s.delete(d.id));
+      await db('paginas', 'readwrite', s => s.delete(IDBKeyRange.bound(d.id + '|', d.id + '|\uffff')));
+      localStorage.removeItem('leitor-pos-' + d.id); inicio();
+    };
+    li.append(a, x); return li;
+  }));
+}
+
+// ---------- Salvar MP3 ----------
+let salvando = false;
+async function salvarMp3() {
+  if (salvando) { salvando = false; return; }
+  const de = Math.max(1, +$('mp3de').value || 1), ate = Math.min(doc.n, +$('mp3ate').value || doc.n), d = doc;
+  if (de > ate) { $('mp3st').textContent = 'Confira o intervalo de páginas.'; return; }
+  parar(); salvando = true; $('mp3ok').textContent = 'Cancelar';
+  tocarEspaco(); // mantém o celular trabalhando com a tela apagada
+  const partes = [];
+  try {
+    for (let p = de; p <= ate; p++) {
+      const ts = await pagina(p);
+      for (let i = 0; i < ts.length; i++) {
+        if (!salvando || d !== doc) throw new Error('cancelado');
+        $('mp3st').textContent = `Página ${p} de ${ate}, trecho ${i + 1} de ${ts.length}`;
+        partes.push(await falar(ts[i]));
+      }
+    }
+    if (!partes.length) throw new Error('não achei texto nessas páginas');
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob(partes, { type: 'audio/mpeg' }));
+    a.download = `${d.nome} - p${de}-${ate}.mp3`; a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+    $('mp3st').textContent = 'Pronto. O MP3 está nos seus downloads.';
+  } catch (e) { $('mp3st').textContent = e.message === 'cancelado' ? 'Cancelado.' : 'Parou: ' + e.message; }
+  salvando = false; $('mp3ok').textContent = 'Salvar MP3';
+  if (noEspaco && !querTocar) som.pause();
+}
+
+// ---------- Painel de voz ----------
+async function painelVoz() {
+  const m = pref.motor;
+  document.querySelectorAll('[name=motor]').forEach(r => { r.checked = r.value === m; });
+  document.querySelectorAll('[data-motor]').forEach(e => { e.hidden = e.dataset.motor !== m; });
+  $('blocoChave').hidden = m === 'aparelho';
+  $('chave').value = pref.chaves[m] || '';
+  const sel = $('voz'); sel.replaceChildren(); $('vozst').textContent = '';
+  if (m !== 'aparelho' && !pref.chaves[m]) return;
+  try {
+    const vs = await MOTORES[m].vozes(pref.chaves[m]);
+    if (m !== pref.motor) return;
+    sel.replaceChildren(...vs.map(([v, n]) => new Option(n, v)));
+    if (!vs.some(v => v[0] === pref.vozes[m])) { pref.vozes[m] = vs[0]?.[0]; salvarPref(); }
+    sel.value = pref.vozes[m];
+  } catch (e) { $('vozst').textContent = e.message; }
+}
+function vozMudou() {
+  salvarPref(); operario?.postMessage({ limpar: true }); esquecerAudios();
+  if (doc) { const q = doc.pos; if (querTocar) tocar(q); else { vez++; som.removeAttribute('src'); } }
+}
+async function testarVoz() {
+  parar(); vez++; tocarEspaco(); $('vozst').textContent = 'Preparando…';
+  const minha = vez;
+  try {
+    const u = URL.createObjectURL(await falar('Olá! Eu vou ler os seus livros em português. Pode apagar a tela e ficar só ouvindo.'));
+    if (minha !== vez) return;
+    noEspaco = false; som.loop = false; som.src = u; som.playbackRate = pref.vel; await som.play(); $('vozst').textContent = '';
+    status('');
+    som.addEventListener('ended', () => { if (minha === vez) som.removeAttribute('src'); }, { once: true });
+  } catch (e) { som.pause(); $('vozst').textContent = e.message; }
+}
+
+// ---------- Ligações ----------
+$('arquivo').onchange = e => { escolher(e.target.files[0]); e.target.value = ''; };
+$('voltar').onclick = () => { parar(); vez++; inicio(); };
+$('tocar').onclick = alternar;
+$('antes').onclick = () => vizinho(-1);
+$('depois').onclick = () => vizinho(1);
+$('pag').onchange = () => { const p = Math.min(doc.n, Math.max(1, Math.round(+$('pag').value) || 1)); if (querTocar) tocarEspaco(); saltar({ p, i: 0 }); };
+$('vel').value = String(pref.vel);
+$('vel').onchange = () => { pref.vel = +$('vel').value; salvarPref(); if (!noEspaco) som.playbackRate = pref.vel; };
+document.querySelectorAll('.abrirVoz').forEach(b => { b.onclick = () => { painelVoz(); $('ocr').checked = pref.ocr; $('dvoz').showModal(); }; });
+document.querySelectorAll('[name=motor]').forEach(r => { r.onchange = () => { pref.motor = r.value; painelVoz(); vozMudou(); }; });
+$('chave').onchange = () => { pref.chaves[pref.motor] = $('chave').value.trim(); painelVoz().then(vozMudou); };
+$('voz').onchange = () => { pref.vozes[pref.motor] = $('voz').value; vozMudou(); };
+$('testar').onclick = testarVoz;
+$('ocr').onchange = () => {
+  pref.ocr = $('ocr').checked; salvarPref();
+  if (doc) { cachePaginas = new Map(); cacheCru = new Map(); mostrada = null; saltar({ p: doc.pos.p, i: 0 }); }
+};
+$('abrirMp3').onclick = () => { $('mp3de').value = doc.pos.p; $('mp3ate').value = doc.n; $('mp3de').max = $('mp3ate').max = doc.n; $('dmp3').showModal(); };
+$('mp3ok').onclick = salvarMp3;
+document.querySelectorAll('dialog .fechar').forEach(b => { b.onclick = () => b.closest('dialog').close(); });
+document.addEventListener('dragover', e => e.preventDefault());
+document.addEventListener('drop', e => { e.preventDefault(); escolher([...e.dataTransfer.files].find(f => /pdf$/i.test(f.name))); });
+document.addEventListener('keydown', e => { if (e.code === 'Space' && doc && !$('leitura').hidden && !/INPUT|SELECT|BUTTON/.test(e.target.tagName) && !document.querySelector('dialog[open]')) { e.preventDefault(); alternar(); } });
+
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').then(() => navigator.serviceWorker.ready).then(() => {
+  // na primeira visita, recarrega uma vez para a voz poder usar vários núcleos
+  if (window.crossOriginIsolated || doc || sessionStorage.getItem('leitor-recarregou')) return;
+  sessionStorage.setItem('leitor-recarregou', '1');
+  if (navigator.serviceWorker.controller) location.reload();
+  else navigator.serviceWorker.addEventListener('controllerchange', () => { if (!doc) location.reload(); }, { once: true });
+}).catch(() => {});
+inicio();

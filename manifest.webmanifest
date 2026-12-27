@@ -1,0 +1,12 @@
+{
+  "name": "Leitor de PDF",
+  "short_name": "Leitor",
+  "description": "Abra um PDF em inglês e ouça em português.",
+  "lang": "pt-BR",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#f4f6f3",
+  "theme_color": "#0c6b58",
+  "icons": [{ "src": "icone-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }]
+}
