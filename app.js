@@ -30,6 +30,7 @@ async function db(loja, modo, f) {
 }
 
 // ---------- Estado ----------
+let abrindo = false;
 let doc = null;            // { id, nome, pdf, n, pos:{p,i} }
 let cachePaginas = new Map();
 let cacheLinhas = new Map();
@@ -54,7 +55,7 @@ function linhas(p) {
 }
 
 async function temImagem(p) {
-  const ops = await (await doc.pdf.getPage(p)).getOperatorList();
+  const ops = await (await doc.pdf.getPage(p)).getOperatorList({ intent: 'print' });
   const O = pdfjs.OPS;
   const im = new Set([O.paintImageXObject, O.paintInlineImageXObject, O.paintImageMaskXObject, O.paintImageXObjectRepeat, O.paintImageMaskXObjectGroup, O.paintInlineImageXObjectGroup]);
   return ops.fnArray.some(f => im.has(f));
@@ -96,38 +97,65 @@ function limparImagem(cv) {
   const qx = q.getContext('2d', { willReadFrequently: true });
   qx.imageSmoothingEnabled = true; qx.imageSmoothingQuality = 'high'; qx.drawImage(p, 0, 0, w, h);
   const f = qx.getImageData(0, 0, w, h).data;
+  let escuros = 0;
   for (let i = 0; i < g.length; i++) {
     const v = Math.min(255, Math.max(0, (g[i] / f[i * 4] * 255 - 40) * 1.2));
     d[i * 4] = d[i * 4 + 1] = d[i * 4 + 2] = v; d[i * 4 + 3] = 255;
+    if (v < 140) escuros++;
   }
   cx.putImageData(im, 0, 0);
   q.width = p.width = 0;
+  return escuros / g.length;
 }
 
-async function lerPorOcr(p) {
-  const pg = await doc.pdf.getPage(p);
+// Desiste de uma página que passe de 45 s (desenho muito cheio) para não travar as seguintes
+async function reconhecer(cv) {
   const w = await ocr();
-  const tentar = async giro => {
+  let tm;
+  const limite = new Promise(ok => { tm = setTimeout(() => ok(null), 45000); });
+  const r = await Promise.race([w.recognize(cv, { rotateAuto: true }, { blocks: true, text: true }), limite]);
+  clearTimeout(tm);
+  if (!r) { ocrPronto = null; w.terminate(); return null; }
+  return r.data;
+}
+let filaOcr = Promise.resolve(); // uma página de cada vez, para o limite de tempo valer por página
+function lerPorOcr(p) {
+  const pr = filaOcr.then(() => lerPorOcrJa(p));
+  filaOcr = pr.catch(() => {});
+  return pr;
+}
+async function lerPorOcrJa(p) {
+  const pg = await doc.pdf.getPage(p);
+  const tentar = async (giro, lado = 1900) => {
     const v1 = pg.getViewport({ scale: 1, rotation: (pg.rotate + giro) % 360 });
-    const v = pg.getViewport({ scale: Math.min(4, 2500 / Math.max(v1.width, v1.height)), rotation: (pg.rotate + giro) % 360 });
+    const v = pg.getViewport({ scale: Math.min(4, lado / Math.max(v1.width, v1.height)), rotation: (pg.rotate + giro) % 360 });
     const cv = document.createElement('canvas');
     cv.width = Math.round(v.width); cv.height = Math.round(v.height);
     // intent print: não depende da tela estar ligada para desenhar
     await pg.render({ canvas: cv, viewport: v, intent: 'print' }).promise;
-    limparImagem(cv);
+    // página de texto tem uns 5 a 20% de tinta; muito mais que isso é foto ou capa, e o OCR perderia minutos nela
+    const tinta = limparImagem(cv);
+    if (tinta > 0.36) { cv.width = 0; return { blocks: [], text: '', confidence: 0, altura: v.height, largura: v.width, vista: v }; }
     const altura = cv.height;
-    const { data } = await w.recognize(cv, { rotateAuto: true }, { blocks: true, text: true });
+    const data = await reconhecer(cv);
+    if (!data) return { blocks: [], text: '', confidence: 0, altura, largura: v.width, vista: v };
     cv.width = 0;
     return Object.assign(data, { altura, vista: v, largura: v.width });
   };
   const d = doc, g0 = d.giro || 0; // as páginas escaneadas de lado costumam vir todas iguais
   let melhor = await tentar(g0);
-  // página escaneada de lado ou de cabeça para baixo
-  if (melhor.confidence < 55 && melhor.text.trim().length > 40) for (const g of [0, 90, 270, 180]) {
-    if (g === g0) continue;
-    const r = await tentar(g);
-    if (r.confidence > melhor.confidence + 8) { melhor = r; d.giro = g; }
-    if (melhor.confidence > 70) break;
+  // Página de lado ou de cabeça para baixo: procura a posição numa imagem pequena, e só então lê a boa.
+  // Capas e fotos também dão nota baixa; depois de duas buscas sem sucesso, para de procurar neste PDF.
+  if (melhor.confidence < 55 && melhor.text.trim().length > 40 && (d.buscas || 0) < 2) {
+    let g1 = g0, nota = 60;
+    for (const g of [0, 90, 270, 180]) {
+      if (g === g0) continue;
+      const r = await tentar(g, 1100);
+      if (r.confidence > nota) { nota = r.confidence; g1 = g; }
+      if (nota > 75) break;
+    }
+    if (g1 !== g0) { const r = await tentar(g1); if (r.confidence > melhor.confidence + 8) { melhor = r; d.giro = g1; } }
+    else d.buscas = (d.buscas || 0) + 1;
   }
   if ((d.giro || 0) !== g0 && d === doc && $('dmarca').open) mostrarPagina(mk.p); // endireita a folha na tela de sublinhar
   bordasOcr.set(p, T.bordasDoOcr(melhor.blocks, melhor.altura));
@@ -442,6 +470,7 @@ function botao() {
   $('tocar').setAttribute('aria-label', querTocar ? 'Pausar' : 'Ouvir');
   if ('mediaSession' in navigator) navigator.mediaSession.playbackState = querTocar ? 'playing' : 'paused';
 }
+function contadorDe(p) { $('pag').value = p; $('total').textContent = 'de ' + doc.n; }
 function contador() {
   $('pag').value = doc.pos.p; $('total').textContent = 'de ' + doc.n;
   localStorage.setItem('leitor-pos-' + doc.id, JSON.stringify(doc.pos));
@@ -466,7 +495,15 @@ async function irPara(q) {
   $('texto').children[doc.pos.i]?.scrollIntoView({ block: 'center', behavior: document.hidden ? 'auto' : 'smooth' });
 }
 
+// Entrega ao pdf.js só os pedaços do arquivo que ele pedir: PDF de 200 MB abre como um pequeno
+function pedacos(blob) {
+  const t = new pdfjs.PDFDataRangeTransport(blob.size, null);
+  t.requestDataRange = (ini, fim) => blob.slice(ini, fim).arrayBuffer().then(b => t.onDataRange(ini, new Uint8Array(b)));
+  return t;
+}
+
 async function abrir(id, nome, blob) {
+  abrindo = true;
   parar(); vez++; som.removeAttribute('src');
   operario?.postMessage({ limpar: true });
   esquecerAudios(); cachePaginas = new Map(); cacheLinhas = new Map(); cacheCru = new Map(); bordasOcr = new Map(); brutos = new Map(); mostrada = null;
@@ -474,17 +511,19 @@ async function abrir(id, nome, blob) {
   $('nome').textContent = nome; status('Abrindo o PDF…');
   try {
     doc?.pdf.destroy?.();
-    const tarefa = pdfjs.getDocument({ data: await blob.arrayBuffer(), cMapUrl: aqui('./lib/pdf/cmaps/'), standardFontDataUrl: aqui('./lib/pdf/standard_fonts/'), wasmUrl: aqui('./lib/pdf/wasm/') });
+    const tarefa = pdfjs.getDocument({ range: pedacos(blob), rangeChunkSize: 262144, disableAutoFetch: true, disableStream: true, cMapUrl: aqui('./lib/pdf/cmaps/'), standardFontDataUrl: aqui('./lib/pdf/standard_fonts/'), wasmUrl: aqui('./lib/pdf/wasm/') });
     tarefa.onPassword = (dar, motivo) => {
       const s = prompt(motivo === 2 ? 'Senha errada. Tente de novo:' : 'Este PDF pede senha:');
       if (s == null) tarefa.destroy(); else dar(s);
     };
     const pdf = await tarefa.promise;
     doc = { id, nome, pdf, n: pdf.numPages, pos: { p: 1, i: 0 } };
-  } catch (e) { doc = null; inicio(); aviso('Não consegui abrir este PDF: ' + e.message); return; }
+    abrindo = false;
+  } catch (e) { abrindo = false; doc = null; inicio(); aviso('Não consegui abrir este PDF: ' + e.message); return; }
   const g = JSON.parse(localStorage.getItem('leitor-pos-' + id) || 'null');
-  if (!g) abrirMarcar(1);
-  mostrarEm(g && g.p <= doc.n ? g : { p: 1, i: 0 });
+  if (g && g.p <= doc.n) return mostrarEm(g);
+  status(''); contadorDe(1);
+  abrirMarcar(1);
 }
 
 const aviso = t => { $('aviso').textContent = t; };
@@ -494,11 +533,10 @@ async function escolher(f) {
   aviso('');
   const nome = f.name.replace(/\.pdf$/i, '');
   const id = `${f.name}|${f.size}`;
-  try {
-    await db('docs', 'readwrite', s => s.put({ id, nome, blob: f, quando: Date.now() }));
-    navigator.storage?.persist?.();
-  } catch { /* sem espaço: abre assim mesmo, só não fica guardado */ }
-  abrir(id, nome, f);
+  await abrir(id, nome, f);
+  if (doc?.id !== id) return;
+  // se faltar espaço, continua aberto; só não fica guardado
+  setTimeout(() => db('docs', 'readwrite', s => s.put({ id, nome, blob: f, quando: Date.now() })).then(() => navigator.storage?.persist?.()).catch(() => {}), 1500);
 }
 
 async function inicio() {
@@ -544,13 +582,15 @@ async function mostrarPagina(p) {
     const rot = (pg.rotate + (d.giro || 0)) % 360;
     const v1 = pg.getViewport({ scale: 1, rotation: rot });
     const cv = document.createElement('canvas');
-    eu.vista = pg.getViewport({ scale: largura * Math.min(3, Math.max(2, devicePixelRatio || 1)) / v1.width, rotation: rot });
+    eu.vista = pg.getViewport({ scale: largura * Math.min(2, Math.max(1.5, devicePixelRatio || 1)) / v1.width, rotation: rot });
     cv.width = Math.round(eu.vista.width); cv.height = Math.round(eu.vista.height);
-    eu.desenho = pg.render({ canvas: cv, viewport: eu.vista });
+    eu.desenho = pg.render({ canvas: cv, viewport: eu.vista, intent: 'print' });
     await eu.desenho.promise;
     if (eu !== mk) return;
     $('mkcanvas').replaceChildren(cv);
     $('mkrola').scrollTop = 0;
+    await espera(1200);
+    if (eu === mk && !brutos.has(p)) cru(p).catch(() => {});
   } catch (e) { if (eu === mk && e.name !== 'RenderingCancelledException') $('mkst').textContent = 'Não consegui mostrar a página: ' + e.message; }
 }
 function limparMarca(t) {
@@ -562,7 +602,7 @@ async function marcar(x, y) { // x, y de 0 a 1 dentro da folha
   const n = ++eu.vez;
   if (!brutos.has(eu.p)) $('mkst').textContent = 'Lendo as linhas desta página…';
   try {
-    if (!brutos.has(eu.p)) { cacheCru.delete(eu.p); await cru(eu.p); }
+    if (!brutos.has(eu.p)) await cru(eu.p);
     if (eu !== mk || n !== eu.vez) return;
     const b = brutos.get(eu.p);
     const m = b && T.acharMarca(b.ls, ...b.ponto(...eu.vista.convertToPdfPoint(x * eu.vista.width, y * eu.vista.height)));
@@ -581,7 +621,7 @@ async function ouvirDaMarca() {
   const { p, marca } = mk || {}; if (!marca) return;
   const d = doc, minha = ++vez;
   querTocar = true; botao(); tocarEspaco();
-  $('dmarca').close();
+  fecharMarcar();
   operario?.postMessage({ limpar: true }); esquecerAudios();
   doc.pos = { p, i: 0 }; contador(); mostrada = null; $('texto').replaceChildren(); status('Traduzindo…');
   const pr = (async () => {
@@ -617,7 +657,14 @@ async function ouvirDaMarca() {
   f.onpointercancel = () => { pts = null; $('mkrisco').setAttribute('points', ''); }; // virou rolagem
 }
 $('abrirMarca').onclick = () => abrirMarcar(doc.pos.p);
-$('mkfechar').onclick = () => $('dmarca').close();
+function fecharMarcar() {
+  if (!mk) return;
+  mk.desenho?.cancel(); mk = null;
+  if ($('dmarca').open) $('dmarca').close();
+  if (doc && !querTocar && !$('texto').children.length) mostrarEm(doc.pos);
+}
+$('mkfechar').onclick = fecharMarcar;
+$('dmarca').onclose = fecharMarcar; // botão voltar do Android e tecla Esc
 $('mkantes').onclick = () => mostrarPagina(mk.p - 1);
 $('mkdepois').onclick = () => mostrarPagina(mk.p + 1);
 $('mkpag').onchange = () => mostrarPagina(+$('mkpag').value);
@@ -712,9 +759,9 @@ document.addEventListener('keydown', e => { if (e.code === 'Space' && doc && !$(
 
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').then(() => navigator.serviceWorker.ready).then(() => {
   // na primeira visita, recarrega uma vez para a voz poder usar vários núcleos
-  if (window.crossOriginIsolated || doc || sessionStorage.getItem('leitor-recarregou')) return;
+  if (window.crossOriginIsolated || doc || abrindo || sessionStorage.getItem('leitor-recarregou')) return;
   sessionStorage.setItem('leitor-recarregou', '1');
   if (navigator.serviceWorker.controller) location.reload();
-  else navigator.serviceWorker.addEventListener('controllerchange', () => { if (!doc) location.reload(); }, { once: true });
+  else navigator.serviceWorker.addEventListener('controllerchange', () => { if (!doc && !abrindo) location.reload(); }, { once: true });
 }).catch(() => {});
 inicio();
