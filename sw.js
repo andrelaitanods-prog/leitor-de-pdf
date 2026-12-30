@@ -10,7 +10,7 @@ function isolar(r) {
   h.set('Cross-Origin-Resource-Policy', 'same-origin');
   return new Response(r.body, { status: r.status, statusText: r.statusText, headers: h });
 }
-self.addEventListener('install', e => { self.skipWaiting(); e.waitUntil(caches.open(CACHE).then(c => c.addAll(BASE))); });
+self.addEventListener('install', e => { self.skipWaiting(); e.waitUntil(caches.open(CACHE).then(c => c.addAll(BASE.map(u => new Request(u, { cache: 'no-cache' }))))); });
 self.addEventListener('activate', e => e.waitUntil((async () => {
   for (const k of await caches.keys()) if (k.startsWith('leitor-') && k !== CACHE) await caches.delete(k);
   await clients.claim();
@@ -24,7 +24,7 @@ self.addEventListener('fetch', e => {
     const lib = u.pathname.includes('/lib/');
     if (lib) { const g = await c.match(e.request); if (g) return isolar(g); }
     try {
-      const r = await fetch(e.request);
+      const r = await fetch(e.request, lib ? {} : { cache: 'no-cache' }); // nunca mistura página velha com código novo
       if (r.status === 200) c.put(e.request, r.clone()).catch(() => {});
       return isolar(r);
     } catch (erro) {
