@@ -19,7 +19,7 @@ const fila = [];
 let ocupado = false;
 
 async function baixar(url) {
-  const cache = await caches.open('vozes-v1').catch(() => null);
+  const cache = self.caches ? await caches.open('vozes-v1').catch(() => null) : null; // sem https não há armazenamento
   let r = cache && await cache.match(url);
   if (r) return r.arrayBuffer();
   r = await fetch(url);
