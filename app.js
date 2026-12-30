@@ -1,10 +1,11 @@
 import * as pdfjs from './lib/pdf/pdf.min.mjs';
 import * as T from './texto.js';
+import * as LG from './linguas.js';
 
 const aqui = f => new URL(f, import.meta.url).href;
 pdfjs.GlobalWorkerOptions.workerSrc = aqui('./lib/pdf/pdf.worker.min.mjs');
 
-const VERSAO = '30/12/2026';
+const VERSAO = '30/12/2026 b';
 const $ = id => document.getElementById(id);
 const espera = ms => new Promise(r => setTimeout(r, ms));
 
@@ -12,6 +13,14 @@ const espera = ms => new Promise(r => setTimeout(r, ms));
 const pref = Object.assign({ motor: 'aparelho', vozes: {}, vel: 1, chaves: {}, ocr: false },
   JSON.parse(localStorage.getItem('leitor-pref') || '{}'));
 const salvarPref = () => localStorage.setItem('leitor-pref', JSON.stringify(pref));
+const VOZ_PADRAO = 'F3', VOZ_LEVE = 'faber';
+if (!pref.natural) { pref.natural = 1; pref.vozes.aparelho = VOZ_PADRAO; salvarPref(); } // a voz natural substitui a antiga
+// se o app fechou sozinho ao carregar a voz natural, faltou memória: volta para a leve
+let semMemoria = false;
+if (localStorage.getItem('leitor-carregando')) {
+  localStorage.removeItem('leitor-carregando');
+  if (/^[FM]\d$/.test(pref.vozes.aparelho)) { pref.vozes.aparelho = VOZ_LEVE; salvarPref(); semMemoria = true; }
+}
 
 // ---------- Guardar PDFs e páginas já processadas ----------
 const banco = new Promise((ok, erro) => {
@@ -217,12 +226,12 @@ function cru(p) {
 // ---------- Tradução ----------
 // Roda no próprio aparelho: sem limite de uso e sem internet depois da primeira vez
 let tradutor = null, pedTrad = new Map(), nTrad = 0;
-function pedirTraducao(textos) {
+function pedirTraducao(textos, de, ate) {
   if (!tradutor) {
     tradutor = new Worker(aqui('./traduz-worker.js'));
     tradutor.onmessage = ({ data: m }) => {
       if (m.progresso != null) {
-        if (pedTrad.size && !$('dmarca').open) status(m.progresso < 100 ? `Baixando o tradutor (só na primeira vez): ${m.progresso}%` : 'Traduzindo…');
+        if (pedTrad.size && !$('dmarca').open) status(m.progresso < 100 ? `Baixando o tradutor${m.lingua ? ' de ' + m.lingua : ''} (só na primeira vez): ${m.progresso}%` : 'Traduzindo…');
         return;
       }
       const p = pedTrad.get(m.id); pedTrad.delete(m.id);
@@ -233,19 +242,41 @@ function pedirTraducao(textos) {
       pedTrad.clear(); tradutor.terminate(); tradutor = null;
     };
   }
-  return new Promise((ok, erro) => { const id = ++nTrad; pedTrad.set(id, [ok, erro]); tradutor.postMessage({ id, textos }); });
+  return new Promise((ok, erro) => { const id = ++nTrad; pedTrad.set(id, [ok, erro]); tradutor.postMessage({ id, textos, de, ate }); });
 }
 
+let tabela = null;
+const prepararLinguas = () => tabela ||= fetch(aqui('./lib/linguas.bin')).then(r => { if (!r.ok) throw new Error('faltou um arquivo do app'); return r.arrayBuffer(); }).then(LG.usarTabela).catch(e => { tabela = null; throw e; });
+
+// Tudo vira português: o texto principal e também as citações em francês, alemão, italiano ou espanhol.
+// Nomes de pessoas e títulos de obras ficam como no original.
 async function traduzir(ps) {
-  if (!ps.length || !T.ehIngles(ps.join(' '))) return ps;
-  return T.corrigirMusica(ps, await pedirTraducao(T.vocabularioMusical(ps))).map(t => t.replace(/\s+/g, ' ').trim()).filter(Boolean);
+  if (!ps.length) return ps;
+  await prepararLinguas();
+  const junto = ps.join(' '), geral = LG.linguaDoTexto(junto) || (T.ehIngles(junto) ? 'en' : 'pt'), alvo = geral === 'pt' ? 'pt' : 'en';
+  const saida = [...ps], porLingua = {};
+  ps.forEach((t, k) => {
+    // parágrafo inteiro em outra língua, ou citações no meio dele
+    const l = LG.linguaDoTexto(t), inteiro = l && l !== alvo && LG.TRADUZIVEIS.has(l) && l === geral;
+    const cs = inteiro ? [{ l, i: 0, f: t.length }] : LG.citacoes(t, geral === 'pt' ? 'pt' : 'en');
+    for (const c of cs) (porLingua[c.l] ||= []).push({ ...c, k, t: t.slice(c.i, c.f) });
+  });
+  const feitas = [];
+  for (const [l, cs] of Object.entries(porLingua)) {
+    const r = await pedirTraducao(cs.map(c => c.t), l === 'en' ? null : l, alvo);
+    cs.forEach((c, i) => feitas.push({ ...c, r: r[i].trim() }));
+  }
+  // de trás para a frente, para as posições continuarem valendo
+  for (const c of feitas.sort((x, y) => y.i - x.i)) saida[c.k] = saida[c.k].slice(0, c.i) + c.r + saida[c.k].slice(c.f);
+  const pt = alvo === 'pt' ? saida : T.corrigirMusica(saida, await pedirTraducao(T.vocabularioMusical(saida)));
+  return pt.map(t => t.replace(/\s+/g, ' ').trim()).filter(Boolean);
 }
 
 // Página pronta para ouvir: lista de trechos em português
 function pagina(p) {
   if (!cachePaginas.has(p)) {
     const d = doc;
-    const chave = `${d.id}|${pref.ocr ? 'ocr' : 'auto'}|${p}`;
+    const chave = `3|${d.id}|${pref.ocr ? 'ocr' : 'auto'}|${p}`;
     const pr = (async () => {
       const g = await db('paginas', 'readonly', s => s.get(chave)).catch(() => null);
       if (g) return g;
@@ -268,6 +299,7 @@ function ligarVoz() {
   if (!operario) {
     operario = new Worker(aqui('./voz-worker.js'), { type: 'module' });
     operario.onmessage = ({ data: m }) => {
+      if (m.carregando != null) { m.carregando ? localStorage.setItem('leitor-carregando', '1') : localStorage.removeItem('leitor-carregando'); return; }
       if (m.progresso != null) {
         const t = m.progresso < 1 ? `Baixando a voz (só na primeira vez): ${Math.round(m.progresso * 100)}%` : '';
         if ($('dvoz').open) $('vozst').textContent = t || 'Preparando…';
@@ -301,7 +333,7 @@ async function conferir(r, nome) {
 const MOTORES = {
   aparelho: {
     adiante: 4000, max: 650,
-    vozes: async () => [['faber', 'Faber'], ['cadu', 'Cadu'], ['jeff', 'Jeff']],
+    vozes: async () => [...['F3', 'F1', 'F4', 'F2', 'F5'].map((v, i) => [v, 'Natural, feminina ' + (i + 1)]), ...['M3', 'M4', 'M1', 'M5', 'M2'].map((v, i) => [v, 'Natural, masculina ' + (i + 1)]), ['faber', 'Leve: Faber'], ['cadu', 'Leve: Cadu'], ['jeff', 'Leve: Jeff']],
     falar: vozAparelho,
   },
   eleven: {
@@ -328,7 +360,7 @@ const MOTORES = {
 
 async function falar(texto) {
   const m = MOTORES[pref.motor];
-  const voz = pref.vozes[pref.motor] || (pref.motor === 'aparelho' ? 'faber' : '');
+  const voz = pref.vozes[pref.motor] || (pref.motor === 'aparelho' ? VOZ_PADRAO : '');
   const chave = pref.chaves[pref.motor];
   if (m.nome && !chave) throw Object.assign(new Error(`Coloque sua chave do ${m.nome} em Voz.`), { definitivo: true });
   if (!voz) throw Object.assign(new Error('Escolha uma voz em Voz.'), { definitivo: true });
@@ -554,7 +586,7 @@ async function abrir(id, nome, blob) {
     const pdf = await tarefa.promise;
     doc = { id, nome, pdf, n: pdf.numPages, pos: { p: 1, i: 0 } };
     // já deixa prontos o tradutor e depois a voz, enquanto a pessoa escolhe onde começar
-    pedirTraducao([]).catch(() => {}).then(() => { if (pref.motor === 'aparelho') { ligarVoz(); operario.postMessage({ preparar: pref.vozes.aparelho || 'faber' }); } });
+    pedirTraducao([]).catch(() => {}).then(() => { if (pref.motor === 'aparelho') { ligarVoz(); operario.postMessage({ preparar: pref.vozes.aparelho || VOZ_PADRAO }); } });
     abrindo = false;
   } catch (e) { abrindo = false; doc = null; inicio(); aviso('Não consegui abrir este PDF: ' + e.message); return; }
   const g = JSON.parse(localStorage.getItem('leitor-pos-' + id) || 'null');
@@ -671,7 +703,7 @@ async function ouvirDaMarca() {
     if (d !== doc) return;
     // a página passa a começar no sublinhado, também quando o PDF for reaberto
     cachePaginas.set(p, Promise.resolve(r));
-    db('paginas', 'readwrite', s => s.put(r, `${d.id}|${pref.ocr ? 'ocr' : 'auto'}|${p}`)).catch(() => {});
+    db('paginas', 'readwrite', s => s.put(r, `3|${d.id}|${pref.ocr ? 'ocr' : 'auto'}|${p}`)).catch(() => {});
     if (minha === vez) { if (querTocar) tocar({ p, i: 0 }); else mostrarEm({ p, i: 0 }); }
   } catch (e) { if (minha === vez) { parar(); status(e.message, true); } }
 }
@@ -761,7 +793,7 @@ async function testarVoz() {
   parar(); vez++; tocarEspaco(); $('vozst').textContent = 'Preparando…';
   const minha = vez;
   try {
-    const u = URL.createObjectURL(await falar('Olá! Eu vou ler os seus livros em português. Pode apagar a tela e ficar só ouvindo.'));
+    const u = URL.createObjectURL(await falar('Olá! Eu vou ler os seus livros em português. Em 1812, Choron citou os solfeggi de Fenaroli, e Bach já era estudado em Leipzig.'));
     if (minha !== vez) return;
     noEspaco = false; som.loop = false; querTocar = true; try { await tocarAudio(u, () => minha === vez); } finally { querTocar = false; } $('vozst').textContent = '';
     status('');
@@ -815,4 +847,5 @@ if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').th
   if (navigator.serviceWorker.controller) location.reload();
   else navigator.serviceWorker.addEventListener('controllerchange', () => { if (!doc && !abrindo) location.reload(); }, { once: true });
 }).catch(() => {});
+if (semMemoria) aviso('Este aparelho não teve memória para a voz natural. Voltei para a voz leve; dá para trocar em Voz.');
 inicio();

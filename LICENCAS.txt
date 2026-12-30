@@ -9,4 +9,7 @@ espeak-ng (GPL 3)                 https://github.com/espeak-ng/espeak-ng
 lamejs (LGPL)                     https://github.com/breezystack/lamejs
 Vozes Piper faber, cadu e jeff (CC0) https://huggingface.co/rhasspy/piper-voices
 Bergamot Translator (MPL 2.0)     https://github.com/browsermt/bergamot-translator
-Modelo de tradução en-pt da Mozilla (MPL 2.0) https://github.com/mozilla/translations
+Modelos de tradução en-pt, fr-en, de-en, it-en e es-en da Mozilla (MPL 2.0) https://github.com/mozilla/translations
+Voz natural Supertonic 2, da Supertone (BigScience Open RAIL-M) https://huggingface.co/Supertone/supertonic-2
+  Modificada: pesos guardados em 16 bits para baixar mais rápido. Licença e restrições de uso em lib/voz/natural/LICENSE.txt
+Tabela de línguas treinada com as listas FrequencyWords (CC BY-SA 4.0) https://github.com/hermitdave/FrequencyWords

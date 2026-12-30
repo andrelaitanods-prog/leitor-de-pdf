@@ -4,6 +4,9 @@ import { createPiperPhonemize } from './lib/voz/piper_phonemize.mjs';
 import { Mp3Encoder } from './lib/voz/lame.mjs';
 import { frases } from './texto.js';
 import './baixar.js';
+import * as N from './natural.js';
+import { usarTabela } from './linguas.js';
+import { paraFalar } from './pronuncia.js';
 
 const base = new URL('./lib/voz/', import.meta.url).href;
 ort.env.wasm.wasmPaths = base;
@@ -26,69 +29,92 @@ async function baixar(url) {
   return b;
 }
 
-async function preparar(nome) {
-  if (atual?.nome === nome) return;
-  const u = `${MODELOS}${nome}/medium/pt_BR-${nome}-medium.onnx`;
-  if (!fon) {
-    const [wasm, data] = await Promise.all(['piper_phonemize.wasm', 'piper_phonemize.data'].map(async f => {
-      if (f.endsWith('.data')) return baixarGrande(base + f, 18077249);
-      const r = await fetch(base + f);
-      if (!r.ok) throw new Error('faltou o arquivo ' + f);
-      return r.arrayBuffer();
-    }));
-    fon = { wasm, data };
-  }
-  const cfg = JSON.parse(new TextDecoder().decode(await baixar(u + '.json')));
-  const modelo = await baixarGrande(u, 63221984, p => postMessage({ progresso: Math.min(p, .99) }));
-  postMessage({ progresso: 1 });
-  if (atual) await atual.sessao.release();
-  atual = null;
-  atual = { nome, cfg, sessao: await ort.InferenceSession.create(modelo, { executionProviders: ['wasm'] }) };
-}
+let tabela = null;
+const linguas = () => tabela ||= baixar(new URL('./lib/linguas.bin', import.meta.url).href).then(usarTabela).catch(e => { tabela = null; throw e; });
 
-function fonemas(texto) {
+// Alfabeto fonético: usado inteiro pelas vozes leves e só nos nomes estrangeiros pela voz natural
+async function carregarFon() {
+  if (fon) return;
+  const [wasm, data] = await Promise.all([baixar(base + 'piper_phonemize.wasm'), baixarGrande(base + 'piper_phonemize.data', 18077249)]);
+  fon = { wasm, data };
+}
+function fonetizar(texto, voz) {
   return new Promise((ok, erro) => {
     createPiperPhonemize({
       wasmBinary: fon.wasm,
       getPreloadedPackage: () => fon.data,
       locateFile: f => base + f.split('/').pop(),
-      print: d => { try { ok(JSON.parse(d).phoneme_ids); } catch (e) { erro(e); } },
+      print: d => { try { ok(JSON.parse(d)); } catch (e) { erro(e); } },
       printErr: () => {},
     }).then(m => {
-      m.callMain(['-l', atual.cfg.espeak.voice, '--input', JSON.stringify([{ text: texto }]), '--espeak_data', '/espeak-ng-data']);
+      m.callMain(['-l', voz, '--input', JSON.stringify([{ text: texto }]), '--espeak_data', '/espeak-ng-data']);
       setTimeout(() => erro(new Error('não consegui pronunciar um trecho')), 3000);
     }).catch(erro);
   });
 }
+const somDe = async (w, l) => { await carregarFon(); return (await fonetizar(w, l)).phonemes.join(''); };
+const ehNatural = nome => N.VOZES.includes(nome);
+const progresso = p => postMessage({ progresso: Math.min(p, .99) });
+
+async function preparar(nome) {
+  await linguas();
+  if (atual?.nome === nome) return;
+  if (ehNatural(nome)) {
+    if (!atual?.natural) {
+      await atual?.sessao?.release(); atual = null;
+      await N.preparar(ort, progresso, x => postMessage({ carregando: x }));
+      postMessage({ progresso: 1 });
+      carregarFon().catch(() => {});
+    }
+    atual = { nome, natural: true };
+    return;
+  }
+  const u = `${MODELOS}${nome}/medium/pt_BR-${nome}-medium.onnx`;
+  await carregarFon();
+  const cfg = JSON.parse(new TextDecoder().decode(await baixar(u + '.json')));
+  const modelo = await baixarGrande(u, 63221984, progresso);
+  postMessage({ progresso: 1 });
+  await atual?.sessao?.release();
+  atual = null;
+  atual = { nome, cfg, sessao: await ort.InferenceSession.create(modelo, { executionProviders: ['wasm'] }) };
+}
+
+async function somLeve(f) {
+  const { cfg, sessao } = atual, ids = (await fonetizar(f, cfg.espeak.voice)).phoneme_ids, inf = cfg.inference;
+  const r = await sessao.run({
+    input: new ort.Tensor('int64', BigInt64Array.from(ids, BigInt), [1, ids.length]),
+    input_lengths: new ort.Tensor('int64', BigInt64Array.from([BigInt(ids.length)]), [1]),
+    scales: new ort.Tensor('float32', Float32Array.from([inf.noise_scale, inf.length_scale, inf.noise_w]), [3]),
+  });
+  return { som: r.output.data, taxa: cfg.audio.sample_rate };
+}
+
+// Junta frases curtas: a voz natural acerta mais a entonação com um pouco de contexto
+function juntarFrases(fs, max) {
+  const out = [];
+  for (const f of fs) if (out.length && out.at(-1).length + f.length < max) out[out.length - 1] += ' ' + f; else out.push(f);
+  return out;
+}
 
 async function falar(texto, nome) {
   await preparar(nome);
-  const { cfg, sessao } = atual;
-  const taxa = cfg.audio.sample_rate;
-  const mp3 = new Mp3Encoder(1, taxa, 64);
-  const partes = [];
-  const pausa = new Int16Array(Math.round(taxa * 0.28));
-  for (const f of frases(texto)) {
-    if (!/[\p{L}\d]/u.test(f)) continue;
-    const ids = await fonemas(f);
-    const inf = cfg.inference;
-    const r = await sessao.run({
-      input: new ort.Tensor('int64', BigInt64Array.from(ids, BigInt), [1, ids.length]),
-      input_lengths: new ort.Tensor('int64', BigInt64Array.from([BigInt(ids.length)]), [1]),
-      scales: new ort.Tensor('float32', Float32Array.from([inf.noise_scale, inf.length_scale, inf.noise_w]), [3]),
-    });
-    const s = r.output.data;
+  const natural = atual.natural, partes = [];
+  let mp3 = null, fs = frases(texto).filter(f => /[\p{L}\d]/u.test(f));
+  if (natural) fs = juntarFrases(fs, 220);
+  for (const f of fs) {
+    const dito = await paraFalar(f, somDe);
+    const { som: s, taxa } = natural ? await N.falar(ort, dito, nome) : await somLeve(dito);
+    mp3 ||= new Mp3Encoder(1, taxa, natural ? 96 : 64);
     let pico = 0.01;
     for (const v of s) { const a = Math.abs(v); if (a > pico) pico = a; }
-    const g = 29000 / Math.max(pico, 0.3);
-    const pcm = new Int16Array(s.length);
+    const g = 29000 / Math.max(pico, 0.3), pcm = new Int16Array(s.length);
     for (let i = 0; i < s.length; i++) pcm[i] = s[i] * g;
-    for (const bloco of [pcm, pausa]) for (let i = 0; i < bloco.length; i += 1152) {
+    for (const bloco of [pcm, new Int16Array(Math.round(taxa * (natural ? 0.32 : 0.28)))]) for (let i = 0; i < bloco.length; i += 1152) {
       const b = mp3.encodeBuffer(bloco.subarray(i, i + 1152));
       if (b.length) partes.push(new Uint8Array(b));
     }
   }
-  const b = mp3.flush();
+  const b = mp3 ? mp3.flush() : [];
   if (b.length) partes.push(new Uint8Array(b));
   return new Blob(partes, { type: 'audio/mpeg' });
 }
