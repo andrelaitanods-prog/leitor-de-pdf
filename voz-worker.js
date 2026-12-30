@@ -3,6 +3,7 @@ import * as ort from './lib/voz/ort.wasm.min.mjs';
 import { createPiperPhonemize } from './lib/voz/piper_phonemize.mjs';
 import { Mp3Encoder } from './lib/voz/lame.mjs';
 import { frases } from './texto.js';
+import './baixar.js';
 
 const base = new URL('./lib/voz/', import.meta.url).href;
 ort.env.wasm.wasmPaths = base;
@@ -14,24 +15,15 @@ let fon = null;   // { wasm, data }
 const fila = [];
 let ocupado = false;
 
-async function baixar(url, aviso) {
-  const cache = await caches.open('vozes-v1');
-  let r = await cache.match(url);
+async function baixar(url) {
+  const cache = await caches.open('vozes-v1').catch(() => null);
+  let r = cache && await cache.match(url);
   if (r) return r.arrayBuffer();
   r = await fetch(url);
   if (!r.ok) throw new Error('não consegui baixar a voz (' + r.status + ')');
-  const total = Number(r.headers.get('content-length')) || 0;
-  const partes = []; let n = 0;
-  const leitor = r.body.getReader();
-  for (;;) {
-    const { done, value } = await leitor.read();
-    if (done) break;
-    partes.push(value); n += value.length;
-    if (aviso && total) postMessage({ progresso: n / total });
-  }
-  const blob = new Blob(partes);
-  try { await cache.put(url, new Response(blob)); } catch {}
-  return blob.arrayBuffer();
+  const b = await r.arrayBuffer();
+  if (cache) await cache.put(url, new Response(b.slice(0))).catch(() => {});
+  return b;
 }
 
 async function preparar(nome) {
@@ -39,6 +31,7 @@ async function preparar(nome) {
   const u = `${MODELOS}${nome}/medium/pt_BR-${nome}-medium.onnx`;
   if (!fon) {
     const [wasm, data] = await Promise.all(['piper_phonemize.wasm', 'piper_phonemize.data'].map(async f => {
+      if (f.endsWith('.data')) return baixarGrande(base + f, 18077249);
       const r = await fetch(base + f);
       if (!r.ok) throw new Error('faltou o arquivo ' + f);
       return r.arrayBuffer();
@@ -46,7 +39,7 @@ async function preparar(nome) {
     fon = { wasm, data };
   }
   const cfg = JSON.parse(new TextDecoder().decode(await baixar(u + '.json')));
-  const modelo = await baixar(u, true);
+  const modelo = await baixarGrande(u, 63221984, p => postMessage({ progresso: Math.min(p, .99) }));
   postMessage({ progresso: 1 });
   if (atual) await atual.sessao.release();
   atual = null;
@@ -105,6 +98,7 @@ async function rodar() {
   ocupado = true;
   while (fila.length) {
     const p = fila.shift();
+    if (p.so) { await preparar(p.voz).catch(() => {}); continue; }
     try { postMessage({ id: p.id, blob: await falar(p.texto, p.voz) }); }
     catch (e) { postMessage({ id: p.id, erro: e.message || String(e) }); }
   }
@@ -116,6 +110,7 @@ onmessage = ev => {
     for (const p of fila.splice(0)) postMessage({ id: p.id, erro: 'cancelado' });
     return;
   }
+  if (ev.data.preparar) { fila.push({ so: true, voz: ev.data.preparar }); return rodar(); }
   fila.push(ev.data);
   rodar();
 };

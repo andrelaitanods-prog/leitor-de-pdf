@@ -43,6 +43,13 @@ h2{font-size:1.05rem;margin:24px 0 4px}
 #texto{max-width:680px;margin:0 auto;padding:20px 14px 240px;font:1.15rem/1.65 Georgia,"Noto Serif",serif}
 #texto p{margin:0 0 4px;padding:8px 10px;border-radius:8px;cursor:pointer;overflow-wrap:anywhere}
 #texto p.agora{background:var(--marca)}
+#lado{display:none}
+#versao{margin-top:32px;font-size:.85rem;color:var(--fraca)}
+@media(min-width:1000px){
+#corpo{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);max-width:1500px;margin:0 auto}
+#lado{display:flex;align-items:flex-start;justify-content:center;position:sticky;top:57px;height:calc(100vh - 57px - 122px);padding:16px;cursor:pointer}
+#lado canvas{max-width:100%;max-height:100%;border:1px solid var(--linha);background:#fff}
+}
 footer{position:fixed;inset:auto 0 0;background:var(--folha);border-top:1px solid var(--linha);padding:8px 14px calc(12px + env(safe-area-inset-bottom))}
 #status{min-height:1.5em;text-align:center;font-size:.9rem;color:var(--fraca)}
 .erro{color:var(--erro)!important}
@@ -93,9 +100,11 @@ dialog a{color:var(--cor)}
   <div class="acoes">
     <label class="b cheio">Abrir PDF<input type="file" id="arquivo" accept="application/pdf,.pdf"></label>
     <button class="b abrirVoz">Voz</button>
+    <button class="b" id="instalar" hidden>Instalar neste aparelho</button>
   </div>
   <p id="aviso" role="alert"></p>
   <section id="guardados" hidden><h2>Continuar ouvindo</h2><ul id="lista"></ul></section>
+  <p id="versao"></p>
 </main>
 
 <div id="leitura" hidden>
@@ -106,7 +115,7 @@ dialog a{color:var(--cor)}
     <button id="abrirMp3">MP3</button>
     <button class="abrirVoz">Voz</button>
   </header>
-  <main id="texto"></main>
+  <div id="corpo"><aside id="lado" title="Clique para sublinhar onde a leitura começa"></aside><main id="texto"></main></div>
   <footer>
     <div id="status" role="status"></div>
     <div class="ctl">

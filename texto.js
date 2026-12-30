@@ -38,10 +38,11 @@ export function linhasDoPdf(itens, altura) {
     if (it.str.trim()) {
       const mesma = l && Math.abs(y - l.y) < Math.max(h, l.h) * 0.6 && x >= l.x2 - l.h * 2 && x - l.x2 < l.h * 4;
       // número de nota de rodapé sobrescrito: não vale a pena ouvir
-      if (mesma && h < l.h * 0.75 && /^[\d,*†‡]+$/.test(it.str.trim())) { l.x2 = Math.max(l.x2, x + it.width); continue; }
+      if (mesma && h < l.h * 0.75 && /^[\d,*†‡]+$/.test(it.str.trim())) { l.x2 = Math.max(l.x2, x + it.width); l.nota = true; continue; }
       if (mesma) {
-        const espaco = x - l.x2 > l.h * 0.15 && !/\s$/.test(l.t) && !/^\s/.test(it.str);
-        l.t += (espaco ? ' ' : '') + it.str;
+        // depois de uma nota retirada o espaço pode ter ido junto com ela
+        const espaco = (x - l.x2 > l.h * 0.15 || (l.nota && /^[\p{L}“‘"(]/u.test(it.str))) && !/\s$/.test(l.t) && !/^\s/.test(it.str);
+        l.t += (espaco ? ' ' : '') + it.str; l.nota = false;
         l.x2 = Math.max(l.x2, x + it.width);
         if (h > l.h) { l.h = h; l.y = y; }
       } else {
@@ -277,6 +278,9 @@ export function corrigirMusica(originais, traduzidos) {
     if (/\bhorns?\b/i.test(en)) t = nome(nome(t, 'chifres|cornos|buzinas', 'trompas', FEM), 'chifre|corno|buzina', 'trompa', FEM);
     if (/bass/i.test(en)) t = t.replace(/linha(s?) d[eo]s? (?:graves?|baixos?)/gi, 'linha$1 do baixo').replace(/(baixo|graves) figurados?/gi, 'baixo cifrado');
     if (/voice[- ]leading/i.test(en)) t = t.replace(/(liderança|condução|direção) (?:da|de|das) voz(?:es)?/gi, 'condução das vozes').replace(/vozes? (?:líder|principal)/gi, 'condução das vozes');
+    if (/\bpartiment[oi]/i.test(en)) t = t.replace(/(?<!\p{L})(p)artim(?!ent[oi]s?(?!\p{L}))\p{L}+/giu, '$1artimentos');
+    if (/\b(sixth|seventh|ninth|eleventh)[- ]chord/i.test(en)) t = t.replace(/(?<!\p{L})(sext|sétim|non|décim)os? (acordes?)(?!\p{L})/giu, (_, o, a) => a + ' de ' + o.toLowerCase() + 'a');
+    if (/\bkeys?\b/i.test(en)) t = t.replace(/(?<!\p{L})chave(s?) (?=(remota|distante|vizinha|próxima|maior|menor|relativa|estranha|diferente)(s|es)?(?!\p{L}))/giu, 'tonalidade$1 ');
     if (/\brests?\b/i.test(en)) t = nome(nome(t, 'descansos', 'pausas', FEM), 'descanso', 'pausa', FEM);
     // o tradutor às vezes come letras dos nomes das notas
     t = t.replace(/(?<!\p{L})(Dó|Ré|Mi|Fá|Sol|Lá|Si) be\p{L}*(?= maior| menor)/gu, '$1 bemol').replace(/(?<!\p{L})(Dó|Ré|Mi|Fá|Sol|Lá|Si) su\p{L}*(?= maior| menor)/gu, '$1 sustenido');

@@ -9,25 +9,13 @@ const FALLBACK = {
 };
 var Module = {};
 
-async function baixar(nome, aviso) {
-  const r = await fetch(PASTA + nome);
-  if (!r.ok) throw new Error('não consegui baixar o tradutor (' + r.status + ')');
-  if (!aviso || !r.body) return r.arrayBuffer();
-  const total = 31561787, partes = []; let n = 0, dito = -1;
-  const l = r.body.getReader();
-  for (;;) {
-    const { done, value } = await l.read();
-    if (done) break;
-    partes.push(value); n += value.length;
-    const p = Math.floor(n / total * 100);
-    if (p !== dito) postMessage({ progresso: Math.min(p, 100) }), dito = p;
-  }
-  return new Blob(partes).arrayBuffer();
-}
+importScripts('baixar.js');
+let dito = -1;
+const baixar = (nome, tamanho, aviso) => baixarGrande(PASTA + nome, tamanho, aviso && (p => { const x = Math.floor(p * 100); if (x !== dito) postMessage({ progresso: dito = x }); }));
 
 let pronto = null;
 const preparar = () => pronto ||= (async () => {
-  const [wasm, modelo, lex, vocab] = await Promise.all([baixar('bergamot-translator-worker.wasm'), baixar('model.enpt.bin', true), baixar('lex.enpt.bin'), baixar('vocab.enpt.spm')]);
+  const [wasm, modelo, lex, vocab] = await Promise.all([baixar('bergamot-translator-worker.wasm', 5174294), baixar('model.enpt.bin', 31561787, true), baixar('lex.enpt.bin', 3970340), baixar('vocab.enpt.spm', 816726)]);
   await new Promise((ok, erro) => {
     Object.assign(Module, {
       instantiateWasm(info, aceitar) {

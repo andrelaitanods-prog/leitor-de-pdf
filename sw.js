@@ -1,6 +1,6 @@
 // Guarda o app no aparelho. As bibliotecas (lib/) não mudam: vêm do cache. O resto tenta a rede primeiro.
-const CACHE = 'leitor-v1';
-const BASE = ['./', 'index.html', 'app.js', 'texto.js', 'voz-worker.js', 'traduz-worker.js', 'manifest.webmanifest', 'icone-512.png', 'lib/pdf/pdf.min.mjs', 'lib/pdf/pdf.worker.min.mjs'];
+const CACHE = 'leitor-v2';
+const BASE = ['./', 'index.html', 'app.js', 'texto.js', 'voz-worker.js', 'traduz-worker.js', 'baixar.js', 'manifest.webmanifest', 'icone-512.png', 'lib/pdf/pdf.min.mjs', 'lib/pdf/pdf.worker.min.mjs'];
 // Estes cabeçalhos deixam a voz usar vários núcleos do processador.
 function isolar(r) {
   if (!r || r.status !== 200) return r;
@@ -17,7 +17,8 @@ self.addEventListener('activate', e => e.waitUntil((async () => {
 })()));
 self.addEventListener('fetch', e => {
   const u = new URL(e.request.url);
-  if (e.request.method !== 'GET' || u.origin !== location.origin) return;
+  // pedaços de arquivo grande: baixar.js cuida de guardar
+  if (e.request.method !== 'GET' || u.origin !== location.origin || e.request.headers.has('range')) return;
   e.respondWith((async () => {
     const c = await caches.open(CACHE);
     const lib = u.pathname.includes('/lib/');

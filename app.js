@@ -4,6 +4,7 @@ import * as T from './texto.js';
 const aqui = f => new URL(f, import.meta.url).href;
 pdfjs.GlobalWorkerOptions.workerSrc = aqui('./lib/pdf/pdf.worker.min.mjs');
 
+const VERSAO = '30/12/2026';
 const $ = id => document.getElementById(id);
 const espera = ms => new Promise(r => setTimeout(r, ms));
 
@@ -188,7 +189,12 @@ function cru(p) {
       const { l, h } = await linhas(p);
       const texto = l.map(x => x.t).join('\n');
       let porOcr = pref.ocr || T.textoRuim(texto);
-      if (!porOcr && texto.length < 200) porOcr = await temImagem(p);
+      if (!pref.ocr && texto.length < 200) {
+        // legenda de figura num PDF que já tem texto de verdade nas páginas ao lado: não é página escaneada
+        const boa = async k => { if (k < 1 || k > d.n) return false; const t = (await linhas(k)).l.map(x => x.t).join('\n'); return t.length > 900 && !T.textoRuim(t); };
+        const legenda = texto && (await Promise.all([p - 3, p - 2, p - 1, p + 1, p + 2, p + 3].map(boa))).some(Boolean);
+        porOcr = !legenda && (porOcr || await temImagem(p));
+      }
       if (porOcr) {
         if (d === doc && p === doc.pos.p) status(`Página ${p} é imagem: reconhecendo o texto…`);
         const r = await lerPorOcr(p);
@@ -258,7 +264,7 @@ function pagina(p) {
 
 // ---------- Vozes ----------
 let operario = null, pedidos = new Map(), nPedido = 0;
-function vozAparelho(texto, voz) {
+function ligarVoz() {
   if (!operario) {
     operario = new Worker(aqui('./voz-worker.js'), { type: 'module' });
     operario.onmessage = ({ data: m }) => {
@@ -277,6 +283,9 @@ function vozAparelho(texto, voz) {
       pedidos.clear(); operario = null;
     };
   }
+}
+function vozAparelho(texto, voz) {
+  ligarVoz();
   return new Promise((ok, erro) => { const id = ++nPedido; pedidos.set(id, [ok, erro]); operario.postMessage({ id, texto, voz }); });
 }
 
@@ -380,7 +389,21 @@ const espaco = (() => {
 })();
 
 const som = $('som');
-let noEspaco = false;
+let noEspaco = false, trocando = false;
+// Alguns Safari não tocam áudio guardado na memória (blob); aí o mesmo áudio vai dentro do endereço
+let semBlob = false;
+const paraData = async u => new Promise(async (ok, erro) => { const l = new FileReader(); l.onload = () => ok(l.result); l.onerror = () => erro(l.error); l.readAsDataURL(await (await fetch(u)).blob()); });
+async function tocarAudio(u, valendo) {
+  trocando = true;
+  const por = async src => { if (!valendo()) return; som.src = src; som.defaultPlaybackRate = som.playbackRate = pref.vel; if (querTocar) await som.play(); };
+  try {
+    if (semBlob) await por(await paraData(u));
+    else try { await por(u); } catch (e) {
+      if (e.name !== 'NotSupportedError') throw e;
+      await por(await paraData(u)); semBlob = true;
+    }
+  } finally { trocando = false; }
+}
 function tocarEspaco() { noEspaco = true; som.loop = true; som.src = espaco; som.play().catch(() => {}); }
 
 async function tocar(q) {
@@ -405,10 +428,9 @@ async function tocar(q) {
       }
     }
     if (minha !== vez) return;
-    noEspaco = false; som.loop = false; som.src = url;
-    som.defaultPlaybackRate = som.playbackRate = pref.vel;
-    status('');
-    if (querTocar) await som.play();
+    noEspaco = false; som.loop = false; status('');
+    await tocarAudio(url, () => minha === vez);
+    if (minha !== vez) return;
     esquecerAudios(k => { const [p, i] = k.split(':').map(Number); return p > q.p || (p === q.p && i >= q.i - 1); });
     adiantar(q, minha);
   } catch (e) {
@@ -450,7 +472,7 @@ async function vizinho(d) {
 som.onended = () => { if (querTocar && !noEspaco) tocar({ p: doc.pos.p, i: doc.pos.i + 1 }); };
 // pausado por ligação, fone desconectado etc.
 som.onpause = () => { if (querTocar && !som.ended && !noEspaco && som.currentTime > 0 && !som.seeking) setTimeout(() => { if (som.paused && querTocar && !noEspaco && !som.ended && som.currentTime > 0) { querTocar = false; botao(); } }, 400); };
-som.onerror = () => { if (querTocar && !noEspaco && som.getAttribute('src')) { audios.delete(chavePos(doc.pos)); tocar({ p: doc.pos.p, i: doc.pos.i + 1 }); } };
+som.onerror = () => { if (querTocar && !trocando && !noEspaco && som.getAttribute('src')) { audios.delete(chavePos(doc.pos)); tocar({ p: doc.pos.p, i: doc.pos.i + 1 }); } };
 
 // Controles na tela bloqueada e no fone
 if ('mediaSession' in navigator) {
@@ -472,10 +494,27 @@ function contador() {
   localStorage.setItem('leitor-pos-' + doc.id, JSON.stringify(doc.pos));
   if ('mediaSession' in navigator) navigator.mediaSession.metadata = new MediaMetadata({ title: doc.nome, artist: `Página ${doc.pos.p} de ${doc.n}`, album: 'Leitor de PDF', artwork: [{ src: aqui('./icone-512.png'), sizes: '512x512', type: 'image/png' }] });
 }
+// Tela larga (PC, iPad deitado): a página original fica ao lado do texto
+let lado = '';
+const larga = matchMedia('(min-width:1000px)');
+async function mostrarLado() {
+  if (!larga.matches || !doc) return;
+  const d = doc, p = doc.pos.p, chave = d.id + p + (d.giro || 0);
+  if (lado === chave) return;
+  lado = chave;
+  try {
+    const pg = await d.pdf.getPage(p), rot = (pg.rotate + (d.giro || 0)) % 360, v1 = pg.getViewport({ scale: 1, rotation: rot });
+    const v = pg.getViewport({ scale: Math.min(3, 1600 / Math.max(v1.width, v1.height)), rotation: rot });
+    const cv = document.createElement('canvas'); cv.width = Math.round(v.width); cv.height = Math.round(v.height);
+    await pg.render({ canvas: cv, viewport: v, intent: 'print' }).promise;
+    if (lado === chave) $('lado').replaceChildren(cv);
+  } catch { if (lado === chave) lado = ''; }
+}
+larga.onchange = mostrarLado;
 let mostrada = null;
 async function irPara(q) {
   const d = doc;
-  doc.pos = q; contador();
+  doc.pos = q; contador(); mostrarLado();
   const chave = d.id + q.p;
   if (mostrada !== chave || !$('texto').children.length) {
     const ts = await pagina(q.p);
@@ -504,7 +543,7 @@ async function abrir(id, nome, blob) {
   operario?.postMessage({ limpar: true });
   esquecerAudios(); cachePaginas = new Map(); cacheLinhas = new Map(); cacheCru = new Map(); bordasOcr = new Map(); brutos = new Map(); mostrada = null;
   $('inicio').hidden = true; $('leitura').hidden = false; $('texto').replaceChildren();
-  $('nome').textContent = nome; status('Abrindo o PDF…');
+  $('nome').textContent = nome; status('Abrindo o PDF…'); lado = ''; $('lado').replaceChildren();
   try {
     doc?.pdf.destroy?.();
     const tarefa = pdfjs.getDocument({ range: pedacos(blob), rangeChunkSize: 262144, disableAutoFetch: true, disableStream: true, cMapUrl: aqui('./lib/pdf/cmaps/'), standardFontDataUrl: aqui('./lib/pdf/standard_fonts/'), wasmUrl: aqui('./lib/pdf/wasm/') });
@@ -514,7 +553,8 @@ async function abrir(id, nome, blob) {
     };
     const pdf = await tarefa.promise;
     doc = { id, nome, pdf, n: pdf.numPages, pos: { p: 1, i: 0 } };
-    pedirTraducao([]).catch(() => {}); // já deixa o tradutor pronto
+    // já deixa prontos o tradutor e depois a voz, enquanto a pessoa escolhe onde começar
+    pedirTraducao([]).catch(() => {}).then(() => { if (pref.motor === 'aparelho') { ligarVoz(); operario.postMessage({ preparar: pref.vozes.aparelho || 'faber' }); } });
     abrindo = false;
   } catch (e) { abrindo = false; doc = null; inicio(); aviso('Não consegui abrir este PDF: ' + e.message); return; }
   const g = JSON.parse(localStorage.getItem('leitor-pos-' + id) || 'null');
@@ -723,7 +763,7 @@ async function testarVoz() {
   try {
     const u = URL.createObjectURL(await falar('Olá! Eu vou ler os seus livros em português. Pode apagar a tela e ficar só ouvindo.'));
     if (minha !== vez) return;
-    noEspaco = false; som.loop = false; som.src = u; som.playbackRate = pref.vel; await som.play(); $('vozst').textContent = '';
+    noEspaco = false; som.loop = false; querTocar = true; try { await tocarAudio(u, () => minha === vez); } finally { querTocar = false; } $('vozst').textContent = '';
     status('');
     som.addEventListener('ended', () => { if (minha === vez) som.removeAttribute('src'); }, { once: true });
   } catch (e) { som.pause(); $('vozst').textContent = e.message; }
@@ -752,6 +792,20 @@ $('mp3ok').onclick = salvarMp3;
 document.querySelectorAll('dialog .fechar').forEach(b => { b.onclick = () => b.closest('dialog').close(); });
 document.addEventListener('dragover', e => e.preventDefault());
 document.addEventListener('drop', e => { e.preventDefault(); escolher([...e.dataTransfer.files].find(f => /pdf$/i.test(f.name))); });
+$('lado').onclick = () => abrirMarcar(doc.pos.p);
+const irPagina = d => { const p = Math.min(doc.n, Math.max(1, doc.pos.p + d)); if (p !== doc.pos.p) { if (querTocar) tocarEspaco(); saltar({ p, i: 0 }); } };
+document.addEventListener('keydown', e => {
+  if (!doc || $('leitura').hidden || /INPUT|SELECT/.test(e.target.tagName) || document.querySelector('dialog[open]') || e.ctrlKey || e.altKey || e.metaKey) return;
+  const f = { ArrowLeft: () => vizinho(-1), ArrowRight: () => vizinho(1), PageUp: () => irPagina(-1), PageDown: () => irPagina(1) }[e.key];
+  if (f) { e.preventDefault(); f(); }
+});
+// app instalado no PC: abrir um PDF pelo Windows com "Abrir com > Leitor de PDF"
+window.launchQueue?.setConsumer(async l => { if (l.files?.[0]) escolher(await l.files[0].getFile()); });
+let convite = null;
+addEventListener('beforeinstallprompt', e => { e.preventDefault(); convite = e; $('instalar').hidden = false; });
+addEventListener('appinstalled', () => { $('instalar').hidden = true; });
+$('instalar').onclick = async () => { convite?.prompt(); if ((await convite?.userChoice)?.outcome === 'accepted') $('instalar').hidden = true; };
+$('versao').textContent = 'Versão ' + VERSAO;
 document.addEventListener('keydown', e => { if (e.code === 'Space' && doc && !$('leitura').hidden && !/INPUT|SELECT|BUTTON/.test(e.target.tagName) && !document.querySelector('dialog[open]')) { e.preventDefault(); alternar(); } });
 
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').then(() => navigator.serviceWorker.ready).then(() => {
