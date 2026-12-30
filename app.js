@@ -5,7 +5,7 @@ import * as LG from './linguas.js';
 const aqui = f => new URL(f, import.meta.url).href;
 pdfjs.GlobalWorkerOptions.workerSrc = aqui('./lib/pdf/pdf.worker.min.mjs');
 
-const VERSAO = '30/12/2026 b';
+const VERSAO = '30/12/2026 c';
 const $ = id => document.getElementById(id);
 const espera = ms => new Promise(r => setTimeout(r, ms));
 
@@ -13,7 +13,7 @@ const espera = ms => new Promise(r => setTimeout(r, ms));
 const pref = Object.assign({ motor: 'aparelho', vozes: {}, vel: 1, chaves: {}, ocr: false },
   JSON.parse(localStorage.getItem('leitor-pref') || '{}'));
 const salvarPref = () => localStorage.setItem('leitor-pref', JSON.stringify(pref));
-const VOZ_PADRAO = 'F3', VOZ_LEVE = 'faber';
+const VOZ_PADRAO = 'M3', VOZ_LEVE = 'faber';
 if (!pref.natural) { pref.natural = 1; pref.vozes.aparelho = VOZ_PADRAO; salvarPref(); } // a voz natural substitui a antiga
 // se o app fechou sozinho ao carregar a voz natural, faltou memória: volta para a leve
 let semMemoria = false;
@@ -333,7 +333,7 @@ async function conferir(r, nome) {
 const MOTORES = {
   aparelho: {
     adiante: 4000, max: 650,
-    vozes: async () => [...['F3', 'F1', 'F4', 'F2', 'F5'].map((v, i) => [v, 'Natural, feminina ' + (i + 1)]), ...['M3', 'M4', 'M1', 'M5', 'M2'].map((v, i) => [v, 'Natural, masculina ' + (i + 1)]), ['faber', 'Leve: Faber'], ['cadu', 'Leve: Cadu'], ['jeff', 'Leve: Jeff']],
+    vozes: async () => [...['M3', 'M4', 'M1', 'M5', 'M2'].map((v, i) => [v, 'Natural, masculina ' + (i + 1)]), ...['F3', 'F1', 'F4', 'F2', 'F5'].map((v, i) => [v, 'Natural, feminina ' + (i + 1)]), ['faber', 'Leve: Faber'], ['cadu', 'Leve: Cadu'], ['jeff', 'Leve: Jeff']],
     falar: vozAparelho,
   },
   eleven: {
