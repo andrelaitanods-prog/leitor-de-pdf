@@ -1,16 +1,17 @@
 import * as pdfjs from './lib/pdf/pdf.min.mjs';
 import * as T from './texto.js';
 import * as LG from './linguas.js';
+import { semReferencias } from './referencias.js';
 
 const aqui = f => new URL(f, import.meta.url).href;
 pdfjs.GlobalWorkerOptions.workerSrc = aqui('./lib/pdf/pdf.worker.min.mjs');
 
-const VERSAO = '30/12/2026 c';
+const VERSAO = '30/12/2026 d';
 const $ = id => document.getElementById(id);
 const espera = ms => new Promise(r => setTimeout(r, ms));
 
 // ---------- Preferências ----------
-const pref = Object.assign({ motor: 'aparelho', vozes: {}, vel: 1, chaves: {}, ocr: false },
+const pref = Object.assign({ motor: 'aparelho', vozes: {}, vel: 1, chaves: {}, ocr: false, refs: false },
   JSON.parse(localStorage.getItem('leitor-pref') || '{}'));
 const salvarPref = () => localStorage.setItem('leitor-pref', JSON.stringify(pref));
 const VOZ_PADRAO = 'M3', VOZ_LEVE = 'faber';
@@ -254,6 +255,7 @@ async function traduzir(ps) {
   if (!ps.length) return ps;
   await prepararLinguas();
   const junto = ps.join(' '), geral = LG.linguaDoTexto(junto) || (T.ehIngles(junto) ? 'en' : 'pt'), alvo = geral === 'pt' ? 'pt' : 'en';
+  if (!pref.refs) { ps = ps.map(t => semReferencias(t, alvo === 'pt' ? 'Nota' : 'Note')).filter(Boolean); if (!ps.length) return ps; }
   const saida = [...ps], porLingua = {};
   ps.forEach((t, k) => {
     // parágrafo inteiro em outra língua, ou citações no meio dele
@@ -276,7 +278,7 @@ async function traduzir(ps) {
 function pagina(p) {
   if (!cachePaginas.has(p)) {
     const d = doc;
-    const chave = `3|${d.id}|${pref.ocr ? 'ocr' : 'auto'}|${p}`;
+    const chave = `4|${d.id}|${pref.ocr ? 'ocr' : 'auto'}|${pref.refs ? 'refs|' : ''}${p}`;
     const pr = (async () => {
       const g = await db('paginas', 'readonly', s => s.get(chave)).catch(() => null);
       if (g) return g;
@@ -703,7 +705,7 @@ async function ouvirDaMarca() {
     if (d !== doc) return;
     // a página passa a começar no sublinhado, também quando o PDF for reaberto
     cachePaginas.set(p, Promise.resolve(r));
-    db('paginas', 'readwrite', s => s.put(r, `3|${d.id}|${pref.ocr ? 'ocr' : 'auto'}|${p}`)).catch(() => {});
+    db('paginas', 'readwrite', s => s.put(r, `4|${d.id}|${pref.ocr ? 'ocr' : 'auto'}|${pref.refs ? 'refs|' : ''}${p}`)).catch(() => {});
     if (minha === vez) { if (querTocar) tocar({ p, i: 0 }); else mostrarEm({ p, i: 0 }); }
   } catch (e) { if (minha === vez) { parar(); status(e.message, true); } }
 }
@@ -810,13 +812,13 @@ $('depois').onclick = () => vizinho(1);
 $('pag').onchange = () => { const p = Math.min(doc.n, Math.max(1, Math.round(+$('pag').value) || 1)); if (querTocar) tocarEspaco(); saltar({ p, i: 0 }); };
 $('vel').value = String(pref.vel);
 $('vel').onchange = () => { pref.vel = +$('vel').value; salvarPref(); if (!noEspaco) som.playbackRate = pref.vel; };
-document.querySelectorAll('.abrirVoz').forEach(b => { b.onclick = () => { painelVoz(); $('ocr').checked = pref.ocr; $('dvoz').showModal(); }; });
+document.querySelectorAll('.abrirVoz').forEach(b => { b.onclick = () => { painelVoz(); $('ocr').checked = pref.ocr; $('pulaRefs').checked = !pref.refs; $('dvoz').showModal(); }; });
 document.querySelectorAll('[name=motor]').forEach(r => { r.onchange = () => { pref.motor = r.value; painelVoz(); vozMudou(); }; });
 $('chave').onchange = () => { pref.chaves[pref.motor] = $('chave').value.trim(); painelVoz().then(vozMudou); };
 $('voz').onchange = () => { pref.vozes[pref.motor] = $('voz').value; vozMudou(); };
 $('testar').onclick = testarVoz;
-$('ocr').onchange = () => {
-  pref.ocr = $('ocr').checked; salvarPref();
+$('ocr').onchange = $('pulaRefs').onchange = () => {
+  pref.ocr = $('ocr').checked; pref.refs = !$('pulaRefs').checked; salvarPref();
   if (doc) { cachePaginas = new Map(); cacheCru = new Map(); mostrada = null; saltar({ p: doc.pos.p, i: 0 }); }
 };
 $('abrirMp3').onclick = () => { $('mp3de').value = doc.pos.p; $('mp3ate').value = doc.n; $('mp3de').max = $('mp3ate').max = doc.n; $('dmp3').showModal(); };

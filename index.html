@@ -141,6 +141,7 @@ dialog a{color:var(--cor)}
     <span class="dica" data-motor="google">Ative a Text-to-Speech API e crie a chave no <a href="https://console.cloud.google.com/apis/credentials" target="_blank" rel="noopener">Google Cloud</a>. Ela fica só neste aparelho.</span>
   </div>
   <label class="campo">Quem lê<select id="voz"></select></label>
+  <label class="op"><input type="checkbox" id="pulaRefs" checked><span>Pular referências<small>Não lê autor, ano e página das citações, nem listas de bibliografia.</small></span></label>
   <label class="op"><input type="checkbox" id="ocr"><span>Reler as páginas como imagem<small>Use se o texto do PDF vier embaralhado. É mais lento.</small></span></label>
   <output id="vozst"></output>
   <div class="fim"><button class="b" id="testar">Testar voz</button><button class="b cheio fechar">Pronto</button></div>
