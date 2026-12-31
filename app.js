@@ -1,12 +1,13 @@
 import * as pdfjs from './lib/pdf/pdf.min.mjs';
 import * as T from './texto.js';
 import * as LG from './linguas.js';
+import * as E from './estante.js';
 import { semReferencias } from './referencias.js';
 
 const aqui = f => new URL(f, import.meta.url).href;
 pdfjs.GlobalWorkerOptions.workerSrc = aqui('./lib/pdf/pdf.worker.min.mjs');
 
-const VERSAO = '30/12/2026 d';
+const VERSAO = '31/12/2026';
 const $ = id => document.getElementById(id);
 const espera = ms => new Promise(r => setTimeout(r, ms));
 
@@ -571,16 +572,18 @@ function pedacos(blob) {
   return t;
 }
 
+const lerPdf = blob => pdfjs.getDocument({ range: pedacos(blob), rangeChunkSize: 262144, disableAutoFetch: true, disableStream: true, cMapUrl: aqui('./lib/pdf/cmaps/'), standardFontDataUrl: aqui('./lib/pdf/standard_fonts/'), wasmUrl: aqui('./lib/pdf/wasm/') });
+
 async function abrir(id, nome, blob) {
   abrindo = true;
   parar(); vez++; som.removeAttribute('src');
   operario?.postMessage({ limpar: true });
   esquecerAudios(); cachePaginas = new Map(); cacheLinhas = new Map(); cacheCru = new Map(); bordasOcr = new Map(); brutos = new Map(); mostrada = null;
   $('inicio').hidden = true; $('leitura').hidden = false; $('texto').replaceChildren();
-  $('nome').textContent = nome; status('Abrindo o PDF…'); lado = ''; $('lado').replaceChildren();
+  $('nome').textContent = E.tituloEAutor(nome).titulo; status('Abrindo o PDF…'); lado = ''; $('lado').replaceChildren();
   try {
     doc?.pdf.destroy?.();
-    const tarefa = pdfjs.getDocument({ range: pedacos(blob), rangeChunkSize: 262144, disableAutoFetch: true, disableStream: true, cMapUrl: aqui('./lib/pdf/cmaps/'), standardFontDataUrl: aqui('./lib/pdf/standard_fonts/'), wasmUrl: aqui('./lib/pdf/wasm/') });
+    const tarefa = lerPdf(blob);
     tarefa.onPassword = (dar, motivo) => {
       const s = prompt(motivo === 2 ? 'Senha errada. Tente de novo:' : 'Este PDF pede senha:');
       if (s == null) tarefa.destroy(); else dar(s);
@@ -610,26 +613,40 @@ async function escolher(f) {
   setTimeout(() => db('docs', 'readwrite', s => s.put({ id, nome, blob: f, quando: Date.now() })).then(() => navigator.storage?.persist?.()).catch(() => {}), 1500);
 }
 
+let estante = 0;
 async function inicio() {
+  const eu = ++estante;
   $('inicio').hidden = false; $('leitura').hidden = true;
   let ds = [];
   try { ds = (await db('docs', 'readonly', s => s.getAll())).sort((a, b) => b.quando - a.quando); } catch {}
-  $('guardados').hidden = !ds.length;
-  $('lista').replaceChildren(...ds.map(d => {
-    const li = document.createElement('li');
-    const a = document.createElement('button'); a.className = 'livro';
-    const g = JSON.parse(localStorage.getItem('leitor-pos-' + d.id) || 'null');
-    a.append(d.nome, Object.assign(document.createElement('small'), { textContent: g ? `parou na página ${g.p}` : 'ainda não lido' }));
-    a.onclick = () => { db('docs', 'readwrite', s => s.put({ ...d, quando: Date.now() })).catch(() => {}); abrir(d.id, d.nome, d.blob); };
-    const x = document.createElement('button'); x.className = 'tirar'; x.textContent = '✕'; x.setAttribute('aria-label', 'Tirar da lista: ' + d.nome);
-    x.onclick = async () => {
-      if (!confirm(`Tirar “${d.nome}” do leitor? O arquivo original continua no aparelho.`)) return;
+  if (eu !== estante) return;
+  const itens = ds.map(d => E.cartao(d, JSON.parse(localStorage.getItem('leitor-pos-' + d.id) || 'null'), {
+    abrir: () => { db('docs', 'readwrite', s => s.put({ ...d, quando: Date.now() })).catch(() => {}); abrir(d.id, d.nome, d.blob); },
+    tirar: async titulo => {
+      if (!confirm(`Tirar “${titulo}” do leitor? O arquivo original continua no aparelho.`)) return;
       await db('docs', 'readwrite', s => s.delete(d.id));
-      await db('paginas', 'readwrite', s => s.delete(IDBKeyRange.bound(d.id + '|', d.id + '|\uffff')));
+      for (const k of ['', '3|', '4|']) await db('paginas', 'readwrite', s => s.delete(IDBKeyRange.bound(k + d.id + '|', k + d.id + '|\uffff')));
+      await db('paginas', 'readwrite', s => s.delete('capa|' + d.id));
       localStorage.removeItem('leitor-pos-' + d.id); inicio();
-    };
-    li.append(a, x); return li;
+    },
   }));
+  $('guardados').hidden = !ds.length; $('outros').hidden = ds.length < 2;
+  $('atual').replaceChildren(...itens.slice(0, 1)); $('lista').replaceChildren(...itens.slice(1));
+  // primeiro as capas já guardadas; depois faz as que faltam, uma por vez
+  const faltam = [];
+  await Promise.all(ds.map(async (d, k) => {
+    const c = await db('paginas', 'readonly', s => s.get('capa|' + d.id)).catch(() => null);
+    if (c) itens[k].vestir(c); else faltam.push(k);
+  }));
+  for (const k of faltam.sort((a, b) => a - b)) {
+    if (eu !== estante || abrindo || $('inicio').hidden) return;
+    const d = ds[k];
+    try {
+      const c = await E.fazerCapa(() => lerPdf(d.blob));
+      itens[k].vestir(c);
+      await db('paginas', 'readwrite', s => s.put(c, 'capa|' + d.id));
+    } catch (e) { console.warn('capa', e.message); }
+  }
 }
 
 // ---------- Sublinhar onde a leitura começa ----------
